@@ -22,6 +22,26 @@ export class WhatsAppLogService {
 		return count > 0;
 	}
 
+	/**
+	 * Momento del último mensaje del cliente en una línea, según el log. Sirve
+	 * para saber si sigue abierta la ventana de 24 h de Meta, en la que se puede
+	 * escribir sin plantilla. Si el mensaje no quedó registrado (por ejemplo, un
+	 * audio o un evento que llegó con el webhook caído), devuelve una fecha más
+	 * antigua o null: el llamador usa entonces la plantilla, que siempre se puede
+	 * enviar. El error contrario no ocurre, porque solo se registra lo que llegó.
+	 */
+	async getLastCustomerMessageAt(
+		phoneNumber: string,
+		botPhoneNumberId: string,
+	): Promise<Date | null> {
+		const row = await WhatsAppMessageLogModel.findOne({
+			where: { phoneNumber, botPhoneNumberId, direction: 'inbound' },
+			order: [['createdDate', 'DESC']],
+			attributes: ['createdDate'],
+		});
+		return (row?.get('createdDate') as Date | undefined) ?? null;
+	}
+
 	async logMessage(data: {
 		phoneNumber: string;
 		botPhoneNumberId: string;

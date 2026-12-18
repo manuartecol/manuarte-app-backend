@@ -574,16 +574,7 @@ export class WhatsAppAgentService {
 			`[WhatsApp Agent] Human agent replied to ${customerPhone} on line ${line.isoCode}; pausing AI.`,
 		);
 
-		await this.aiStateService.pause(
-			line.phoneNumberId,
-			customerPhone,
-			'human_reply',
-		);
-		await this.clearInFlightFlows(line.phoneNumberId, customerPhone);
-
-		// Si había mensajes del cliente esperando el debounce, se descartan: la
-		// persona ya contestó y una respuesta de la IA sería duplicada.
-		this.discardBufferedMessages(line.phoneNumberId, customerPhone);
+		await this.handOverToHuman(line, customerPhone);
 
 		this.logService
 			.logMessage({
@@ -598,6 +589,85 @@ export class WhatsAppAgentService {
 			})
 			.catch(err =>
 				console.error('[WhatsApp Agent] Error saving human agent log:', err),
+			);
+	};
+
+	/**
+	 * Una persona tomó la conversación: la IA se pausa, se descartan los flujos
+	 * a medias y los mensajes del cliente que esperaban el debounce (una
+	 * respuesta de la IA encima de la de la persona sería duplicada). Es el
+	 * mismo efecto para un echo del personal y para un documento enviado desde
+	 * el panel.
+	 */
+	private handOverToHuman = async (
+		line: WhatsAppLine,
+		customerPhone: string,
+	): Promise<void> => {
+		await this.aiStateService.pause(
+			line.phoneNumberId,
+			customerPhone,
+			'human_reply',
+		);
+		await this.clearInFlightFlows(line.phoneNumberId, customerPhone);
+		this.discardBufferedMessages(line.phoneNumberId, customerPhone);
+	};
+
+	/**
+	 * Registra un envío del personal hecho por la API de la línea (hoy, un PDF
+	 * desde el panel). Ese mensaje no pasa por la app de WhatsApp Business, así
+	 * que no hay echo que pause a la IA: se pausa aquí. El wamid se registra como
+	 * propio por si Meta emitiera un echo, para no procesarlo dos veces.
+	 *
+	 * El documento ya llegó al cliente cuando esto se ejecuta, así que un fallo
+	 * aquí se registra pero no se propaga: el vendedor no debe ver un error de
+	 * un envío que sí salió.
+	 */
+	recordStaffSend = async (data: {
+		line: WhatsAppLine;
+		customerPhone: string;
+		messageId: string | null;
+		text: string;
+		intent: string;
+	}): Promise<void> => {
+		const { line, messageId, text, intent } = data;
+		const customerPhone = normalizePhone(data.customerPhone);
+
+		try {
+			await this.aiStateService.registerSelfSend(messageId);
+			await this.handOverToHuman(line, customerPhone);
+			console.log(
+				`[WhatsApp Agent] Staff sent a document to ${customerPhone} on line ${line.isoCode}; pausing AI.`,
+			);
+		} catch (error) {
+			console.error(
+				`[WhatsApp Agent] Could not pause AI after a staff send to ${customerPhone}:`,
+				error,
+			);
+			this.logService
+				.logError({
+					context: 'recordStaffSend',
+					error,
+					phoneNumber: customerPhone,
+					botPhoneNumberId: line.phoneNumberId,
+				})
+				.catch(e =>
+					console.error('[WhatsApp Agent] Failed to save error log:', e),
+				);
+		}
+
+		this.logService
+			.logMessage({
+				phoneNumber: customerPhone,
+				botPhoneNumberId: line.phoneNumberId,
+				direction: 'outbound',
+				text,
+				intent,
+				countryPrefix: this.countryPrefixOf(customerPhone),
+				source: 'human',
+				messageId,
+			})
+			.catch(err =>
+				console.error('[WhatsApp Agent] Error saving staff send log:', err),
 			);
 	};
 
@@ -1494,3 +1564,11 @@ export class WhatsAppAgentService {
 		}
 	};
 }
+
+/**
+ * Instancia única. El buffer de mensajes y la cola viven en memoria dentro de
+ * ella, así que quien necesite pausar a la IA desde fuera del webhook (el envío
+ * de documentos desde el panel) tiene que usar la misma instancia: con otra, el
+ * descarte del buffer no alcanzaría los mensajes pendientes.
+ */
+export const whatsAppAgentService = new WhatsAppAgentService();

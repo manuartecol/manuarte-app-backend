@@ -3,9 +3,8 @@ import { Handler } from 'express';
 import { DocsService } from './service';
 import { QuoteService } from '../quote/service';
 import { BillingService } from '../billing/service';
-import { WhatsAppService } from '../whatsapp/service';
+import { DocsWhatsAppDeliveryService } from './whatsapp-delivery.service';
 import { calculateTotals } from './utils';
-import { ENV } from '../../config/env';
 
 /**
  * Un fallo de la API de WhatsApp llega como error de axios, con un mensaje en
@@ -26,18 +25,18 @@ export class DocsController {
 	private docsService;
 	private quoteService;
 	private billingService;
-	private whatsAppService;
+	private deliveryService;
 
 	constructor(
 		docsService: DocsService,
 		quoteService: QuoteService,
 		billingService: BillingService,
-		whatsAppService: WhatsAppService,
+		deliveryService: DocsWhatsAppDeliveryService,
 	) {
 		this.docsService = docsService;
 		this.quoteService = quoteService;
 		this.billingService = billingService;
-		this.whatsAppService = whatsAppService;
+		this.deliveryService = deliveryService;
 	}
 
 	getQuotePdf: Handler = async (req, res, next) => {
@@ -78,43 +77,21 @@ export class DocsController {
 			}
 
 			const buffer = await this.docsService.generateQuote(serialNumber);
-			const filename = `CTZ-${serialNumber}.pdf`;
-			const mediaId = await this.whatsAppService.uploadMedia(buffer, filename);
 
-			const customerName =
-				(quote.fullName as string)?.toUpperCase() ?? 'CONSUMIDOR FINAL';
-			const { total } = calculateTotals(quote);
-			const templateParams = {
-				customerName,
+			// Sin `.catch`: si el envío al cliente falla, el error sube y el
+			// vendedor lo ve. La copia a la tienda sí va aparte, porque su fallo no
+			// afecta al cliente.
+			await this.deliveryService.deliver({
+				kind: 'quote',
+				countryIsoCode: quote.countryIsoCode,
+				recipientPhone: `${quote.callingCode}${quote.phoneNumber}`,
+				buffer,
+				filename: `CTZ-${serialNumber}.pdf`,
 				serialNumber,
-				total,
-				docName: filename,
-				templateName: 'send_quote',
-			};
-
-			// Sin `.catch`, igual que en facturas: si el envío al cliente falla, el
-			// error sube y el vendedor lo ve. Antes se registraba y la respuesta
-			// seguía siendo "PDF enviado correctamente" aunque no hubiera llegado.
-			// La copia a la tienda sí va aparte, porque su fallo no afecta al cliente
-			const recipientPhone = `${quote.callingCode}${quote.phoneNumber}`;
-			await this.whatsAppService.sendTemplate(
-				recipientPhone,
-				mediaId,
-				templateParams,
-			);
-
-			const shopPhone =
-				quote.countryIsoCode === 'CO'
-					? ENV.SHOP_NOTIFY_CO_PHONE
-					: ENV.SHOP_NOTIFY_EC_PHONE;
-
-			if (shopPhone) {
-				this.whatsAppService
-					.sendTemplate(shopPhone, mediaId, templateParams)
-					.catch(err =>
-						console.error('Error sending WhatsApp to shop:', err.message),
-					);
-			}
+				customerName:
+					(quote.fullName as string)?.toUpperCase() ?? 'CONSUMIDOR FINAL',
+				total: calculateTotals(quote).total,
+			});
 
 			res.status(200).json({ message: 'PDF enviado correctamente' });
 		} catch (error) {
@@ -160,39 +137,21 @@ export class DocsController {
 			}
 
 			const buffer = await this.docsService.generateBilling(serialNumber);
-			const filename = `FCT-${serialNumber}.pdf`;
-			const mediaId = await this.whatsAppService.uploadMedia(buffer, filename);
 
-			const customerName =
-				(billing.fullName as string)?.toUpperCase() ?? 'CONSUMIDOR FINAL';
-			const { total } = calculateTotals(billing);
-			const templateParams = {
-				customerName,
+			// Sin `.catch`: si el envío al cliente falla, el error sube y el
+			// vendedor lo ve. La copia a la tienda sí va aparte, porque su fallo no
+			// afecta al cliente.
+			await this.deliveryService.deliver({
+				kind: 'billing',
+				countryIsoCode: billing.countryIsoCode,
+				recipientPhone: `${billing.callingCode}${billing.phoneNumber}`,
+				buffer,
+				filename: `FCT-${serialNumber}.pdf`,
 				serialNumber,
-				total,
-				docName: filename,
-				templateName: 'send_billing',
-			};
-
-			const recipientPhone = `${billing.callingCode}${billing.phoneNumber}`;
-			await this.whatsAppService.sendTemplate(
-				recipientPhone,
-				mediaId,
-				templateParams,
-			);
-
-			const shopPhone =
-				billing.countryIsoCode === 'CO'
-					? ENV.SHOP_NOTIFY_CO_PHONE
-					: ENV.SHOP_NOTIFY_EC_PHONE;
-
-			if (shopPhone) {
-				this.whatsAppService
-					.sendTemplate(shopPhone, mediaId, templateParams)
-					.catch(err =>
-						console.error('Error sending WhatsApp to shop:', err.message),
-					);
-			}
+				customerName:
+					(billing.fullName as string)?.toUpperCase() ?? 'CONSUMIDOR FINAL',
+				total: calculateTotals(billing).total,
+			});
 
 			res.status(200).json({ message: 'PDF enviado correctamente' });
 		} catch (error) {

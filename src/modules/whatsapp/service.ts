@@ -118,10 +118,10 @@ export class WhatsAppService {
 		mediaId: string,
 		params: SendTemplateParams,
 		phoneNumberId: string = ENV.WHATSAPP_DOCS_PHONE_NUMBER_ID,
-	): Promise<void> => {
+	): Promise<string | null> => {
 		const { customerName, serialNumber, total, docName, templateName } = params;
 
-		await axios.post(
+		const response = await axios.post(
 			`${GRAPH_API_BASE}/${phoneNumberId}/messages`,
 			{
 				messaging_product: 'whatsapp',
@@ -162,5 +162,7 @@ export class WhatsAppService {
 				},
 			},
 		);
+
+		return response.data?.messages?.[0]?.id ?? null;
 	};
 }

@@ -4,6 +4,9 @@ import { BillingModel } from '../billing/model';
 import { DocsController } from './controller';
 import { DocsService } from './service';
 import { WhatsAppService } from '../whatsapp/service';
+import { WhatsAppLogService } from '../whatsapp-agent/logging/log.service';
+import { whatsAppAgentService } from '../whatsapp-agent/service';
+import { DocsWhatsAppDeliveryService } from './whatsapp-delivery.service';
 import { authorize } from '../../middlewares/authorize';
 import { QuotePermissions, BillingPermissions } from '../permission/enums';
 import { QuoteService } from '../quote/service';
@@ -13,14 +16,18 @@ const router = Router();
 
 const quoteService = new QuoteService(QuoteModel);
 const billingService = new BillingService(BillingModel);
-const whatsAppService = new WhatsAppService();
+const deliveryService = new DocsWhatsAppDeliveryService(
+	new WhatsAppService(),
+	new WhatsAppLogService(),
+	whatsAppAgentService,
+);
 const docsService = new DocsService(quoteService, billingService);
 
 const docsController = new DocsController(
 	docsService,
 	quoteService,
 	billingService,
-	whatsAppService,
+	deliveryService,
 );
 
 router.get(

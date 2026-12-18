@@ -1,11 +1,10 @@
 import { Router } from 'express';
-import { WhatsAppAgentService } from './service';
+import { whatsAppAgentService } from './service';
 import { WhatsAppAgentController } from './controller';
 import { verifyMetaSignature } from '../../middlewares/verifyMetaSignature';
 
 const router = Router();
 
-const whatsAppAgentService = new WhatsAppAgentService();
 const whatsAppAgentController = new WhatsAppAgentController(
 	whatsAppAgentService,
 );
