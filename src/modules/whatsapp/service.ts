@@ -5,6 +5,15 @@ import { formatCurrency } from '../docs/utils';
 
 const GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
 
+/**
+ * El número de documentos y las líneas del agente están en WABA distintos, y
+ * un token solo sirve a los números de su propio WABA. Se elige por número.
+ */
+const tokenFor = (phoneNumberId: string): string =>
+	phoneNumberId === ENV.WHATSAPP_DOCS_PHONE_NUMBER_ID
+		? ENV.WHATSAPP_DOCS_ACCESS_TOKEN || ENV.WHATSAPP_ACCESS_TOKEN
+		: ENV.WHATSAPP_ACCESS_TOKEN;
+
 type SendTemplateParams = {
 	customerName: string;
 	serialNumber: string;
@@ -34,7 +43,7 @@ export class WhatsAppService {
 			{
 				headers: {
 					...form.getHeaders(),
-					Authorization: `Bearer ${ENV.WHATSAPP_ACCESS_TOKEN}`,
+					Authorization: `Bearer ${tokenFor(phoneNumberId)}`,
 					'Content-Length': form.getLengthSync(),
 				},
 				maxBodyLength: Infinity,
@@ -66,7 +75,7 @@ export class WhatsAppService {
 			},
 			{
 				headers: {
-					Authorization: `Bearer ${ENV.WHATSAPP_ACCESS_TOKEN}`,
+					Authorization: `Bearer ${tokenFor(phoneNumberId)}`,
 					'Content-Type': 'application/json',
 				},
 			},
@@ -95,7 +104,7 @@ export class WhatsAppService {
 			},
 			{
 				headers: {
-					Authorization: `Bearer ${ENV.WHATSAPP_ACCESS_TOKEN}`,
+					Authorization: `Bearer ${tokenFor(phoneNumberId)}`,
 					'Content-Type': 'application/json',
 				},
 			},
@@ -108,11 +117,12 @@ export class WhatsAppService {
 		to: string,
 		mediaId: string,
 		params: SendTemplateParams,
+		phoneNumberId: string = ENV.WHATSAPP_DOCS_PHONE_NUMBER_ID,
 	): Promise<void> => {
 		const { customerName, serialNumber, total, docName, templateName } = params;
 
 		await axios.post(
-			`${GRAPH_API_BASE}/${ENV.WHATSAPP_DOCS_PHONE_NUMBER_ID}/messages`,
+			`${GRAPH_API_BASE}/${phoneNumberId}/messages`,
 			{
 				messaging_product: 'whatsapp',
 				recipient_type: 'individual',
@@ -147,7 +157,7 @@ export class WhatsAppService {
 			},
 			{
 				headers: {
-					Authorization: `Bearer ${ENV.WHATSAPP_ACCESS_TOKEN}`,
+					Authorization: `Bearer ${tokenFor(phoneNumberId)}`,
 					'Content-Type': 'application/json',
 				},
 			},
