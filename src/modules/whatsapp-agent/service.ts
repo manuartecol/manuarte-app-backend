@@ -51,7 +51,13 @@ import {
 } from './helpers/product-helpers';
 import { AiStateService } from './agent-services/ai-state.service';
 import { isAiAllowed, normalizePhone } from './helpers/phone-access';
-import { getLineByPhoneNumberId, logRegisteredLines, WhatsAppLine } from './lines';
+import {
+	getLineByPhoneNumberId,
+	getRegisteredLines,
+	logRegisteredLines,
+	WhatsAppLine,
+} from './lines';
+import { checkWebhookSignatureConfig } from '../../middlewares/verifyMetaSignature';
 
 import {
 	IntentHandlerService,
@@ -186,6 +192,16 @@ export class WhatsAppAgentService {
 
 	constructor() {
 		logRegisteredLines();
+		const hasLines = getRegisteredLines().length > 0;
+		checkWebhookSignatureConfig(hasLines);
+		// Con el token del bot, el número de documentos no puede enviar: fallan
+		// los PDF de Ecuador y las copias a las tiendas.
+		if (hasLines && !ENV.WHATSAPP_DOCS_ACCESS_TOKEN) {
+			console.warn(
+				'[WhatsApp Agent] ⚠️  WHATSAPP_DOCS_ACCESS_TOKEN not set: the documents number falls back to WHATSAPP_ACCESS_TOKEN, ' +
+					'which belongs to the agent WABA. PDF sends through the documents number will fail.',
+			);
+		}
 		if (ENV.WHATSAPP_AGENT_TEST_COMMANDS) {
 			console.warn(
 				`[WhatsApp Agent] ⚠️  Test commands enabled: "${this.RESUME_COMMAND}" written by the staff resumes the AI. ` +

@@ -27,8 +27,15 @@
  * Los wamid se mantienen tal cual por defecto: así, ejecutar dos veces el mismo
  * fixture ejercita la deduplicación (la segunda vez debe ignorarse). Con
  * --fresh-ids se aleatorizan para simular mensajes nuevos.
+ *
+ * El payload se firma con WHATSAPP_APP_SECRET igual que lo hace Meta
+ * (X-Hub-Signature-256). Sin secreto, el .env local necesita
+ * WHATSAPP_WEBHOOK_SKIP_SIGNATURE=true, o el webhook responde 401 a todo. Con
+ * --bad-signature se envía una firma inválida, para comprobar que el webhook la
+ * rechaza con 401: solo tiene sentido con secreto y sin el skip.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const dotenv = require('dotenv');
@@ -116,7 +123,7 @@ const main = async () => {
 		console.log('Fixtures disponibles:\n');
 		for (const name of listFixtures()) console.log(`  ${name}`);
 		console.log(
-			'\nUso: npm run wa:replay -- <fixture> [--line CO|EC] [--from <número>] [--url <base>] [--fresh-ids]',
+			'\nUso: npm run wa:replay -- <fixture> [--line CO|EC] [--from <número>] [--url <base>] [--fresh-ids] [--bad-signature]',
 		);
 		process.exit(args.length === 0 ? 1 : 0);
 	}
@@ -129,6 +136,7 @@ const main = async () => {
 	const baseUrl = valueAfter('--url') || DEFAULT_URL;
 	const from = (valueAfter('--from') || '').replace(/\D/g, '');
 	const freshIds = args.includes('--fresh-ids');
+	const badSignature = args.includes('--bad-signature');
 	const iso = (valueAfter('--line') || 'CO').toUpperCase();
 
 	if (!LINES.includes(iso)) {
@@ -184,11 +192,33 @@ const main = async () => {
 		);
 	}
 
-	const response = await fetch(target, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify(payload),
-	});
+	const body = JSON.stringify(payload);
+	const headers = { 'Content-Type': 'application/json' };
+	const secret = process.env.WHATSAPP_APP_SECRET;
+	const skipSignature = process.env.WHATSAPP_WEBHOOK_SKIP_SIGNATURE === 'true';
+	if (badSignature && (skipSignature || !secret)) {
+		console.error(
+			'--bad-signature necesita WHATSAPP_APP_SECRET configurado y WHATSAPP_WEBHOOK_SKIP_SIGNATURE distinto de true: ' +
+				'si no, el webhook no comprueba la firma y la prueba no prueba nada.',
+		);
+		process.exit(1);
+	}
+	if (!secret && !skipSignature) {
+		console.error(
+			'Sin WHATSAPP_APP_SECRET el webhook rechaza todos los eventos con 401. ' +
+				'Configúralo, o pon WHATSAPP_WEBHOOK_SKIP_SIGNATURE=true en el .env local.',
+		);
+		process.exit(1);
+	}
+	if (badSignature) {
+		headers['X-Hub-Signature-256'] = `sha256=${'0'.repeat(64)}`;
+	} else if (secret) {
+		headers['X-Hub-Signature-256'] =
+			'sha256=' +
+			crypto.createHmac('sha256', secret).update(body).digest('hex');
+	}
+
+	const response = await fetch(target, { method: 'POST', headers, body });
 
 	console.log(`\n→ ${response.status} ${response.statusText}`);
 	console.log(

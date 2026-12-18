@@ -59,12 +59,32 @@ export const ENV = {
 	// ── WhatsApp Cloud API: credenciales comunes a todos los números ─────────
 	WHATSAPP_ACCESS_TOKEN: process.env.WHATSAPP_ACCESS_TOKEN ?? '',
 	WHATSAPP_VERIFY_TOKEN: process.env.WHATSAPP_VERIFY_TOKEN ?? '',
+	/**
+	 * App Secret de la app de Meta que recibe el webhook. Con él se comprueba la
+	 * firma `X-Hub-Signature-256` de cada evento (ver verifyMetaSignature.ts).
+	 * Sin él, el webhook rechaza todo, en cualquier entorno.
+	 */
+	WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET ?? '',
+	/**
+	 * Solo para el .env local: con 'true' el webhook no comprueba la firma, para
+	 * usar `npm run wa:replay` sin el App Secret real. Nunca en staging ni en
+	 * producción: cualquiera podría enviar eventos falsos.
+	 */
+	WHATSAPP_WEBHOOK_SKIP_SIGNATURE:
+		process.env.WHATSAPP_WEBHOOK_SKIP_SIGNATURE === 'true',
 
 	// ── Envío de documentos PDF desde el panel ───────────────────────────────
 	// Número dedicado a cotizaciones y facturas, por plantilla. No es una línea
 	// del agente y no interviene en la lógica de Coexistence.
 	WHATSAPP_DOCS_PHONE_NUMBER_ID:
 		process.env.WHATSAPP_DOCS_PHONE_NUMBER_ID ?? '',
+	/**
+	 * Token del WABA al que pertenece el número de documentos, que no es el
+	 * mismo del bot: un solo token no sirve a los dos. Vacío, se usa
+	 * WHATSAPP_ACCESS_TOKEN (comportamiento anterior) y el agente lo avisa al
+	 * arrancar si hay líneas registradas.
+	 */
+	WHATSAPP_DOCS_ACCESS_TOKEN: process.env.WHATSAPP_DOCS_ACCESS_TOKEN ?? '',
 
 	// ── Agente Gema: líneas ──────────────────────────────────────────────────
 	// Cada línea es una operación independiente. El phone_number_id que llega

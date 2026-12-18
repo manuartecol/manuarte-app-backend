@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { WhatsAppAgentService } from './service';
 import { WhatsAppAgentController } from './controller';
+import { verifyMetaSignature } from '../../middlewares/verifyMetaSignature';
 
 const router = Router();
 
@@ -10,6 +11,10 @@ const whatsAppAgentController = new WhatsAppAgentController(
 );
 
 router.get('/webhook', whatsAppAgentController.verifyWebhook);
-router.post('/webhook', whatsAppAgentController.receiveMessage);
+router.post(
+	'/webhook',
+	verifyMetaSignature,
+	whatsAppAgentController.receiveMessage,
+);
 
 export default router;
