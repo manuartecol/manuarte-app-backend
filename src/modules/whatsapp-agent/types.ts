@@ -348,7 +348,25 @@ export interface WebhookValue {
 	messages?: WebhookMessage[];
 	/** Mensajes del personal (campo `smb_message_echoes`). */
 	message_echoes?: WebhookMessage[];
-	statuses?: unknown[];
+	statuses?: WebhookStatus[];
+}
+
+/**
+ * Estado de entrega de un mensaje saliente. Meta acepta el envío con un 200 y
+ * avisa después, por aquí, si no pudo entregarlo (`failed`), con el motivo en
+ * `errors`.
+ */
+export interface WebhookStatus {
+	id?: string;
+	status?: 'sent' | 'delivered' | 'read' | 'failed' | string;
+	timestamp?: string;
+	recipient_id?: string;
+	errors?: {
+		code?: number;
+		title?: string;
+		message?: string;
+		error_data?: { details?: string };
+	}[];
 }
 
 export interface WebhookChange {

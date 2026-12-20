@@ -35,6 +35,7 @@ import {
 	UserSession,
 	WebhookChange,
 	WebhookMessage,
+	WebhookStatus,
 	WebhookValue,
 } from './types';
 import {
@@ -356,7 +357,7 @@ export class WhatsAppAgentService {
 		value: WebhookValue | undefined,
 	): Promise<void> => {
 		if (value?.statuses?.length) {
-			console.log('[WhatsApp Agent] Status update event, ignoring.');
+			this.reportFailedDeliveries(line, value.statuses);
 			return;
 		}
 
@@ -364,6 +365,41 @@ export class WhatsAppAgentService {
 			await this.withSeenRollback(message?.id ?? null, () =>
 				this.handleInboundMessage(line, message),
 			);
+		}
+	};
+
+	/**
+	 * Meta responde 200 al enviar y solo después avisa si no pudo entregar el
+	 * mensaje (número sin WhatsApp, cuenta sin método de pago, límite de
+	 * plantillas...). Sin esto, un PDF que nunca llegó se daba por enviado y el
+	 * motivo se perdía. Los estados normales (sent, delivered, read) se ignoran.
+	 */
+	private reportFailedDeliveries = (
+		line: WhatsAppLine,
+		statuses: WebhookStatus[],
+	): void => {
+		for (const status of statuses) {
+			if (status?.status !== 'failed') continue;
+
+			const error = status.errors?.[0];
+			const code = error?.code ?? 'unknown';
+			const detail = [error?.title, error?.error_data?.details]
+				.filter(Boolean)
+				.join(' — ');
+			console.warn(
+				`[WhatsApp Agent] Delivery failed for ${status.recipient_id ?? 'unknown'} on line ${line.isoCode} (${status.id ?? 'no id'}): ${code} ${detail}`,
+			);
+			this.logService
+				.logError({
+					context: `deliveryFailed:${code}`,
+					error: new Error(`${code} ${detail}`.trim()),
+					phoneNumber: status.recipient_id,
+					botPhoneNumberId: line.phoneNumberId,
+					rawText: status.id,
+				})
+				.catch(e =>
+					console.error('[WhatsApp Agent] Failed to save error log:', e),
+				);
 		}
 	};
 
