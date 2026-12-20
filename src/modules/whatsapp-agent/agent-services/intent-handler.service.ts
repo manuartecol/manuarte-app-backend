@@ -2052,7 +2052,7 @@ export class IntentHandlerService {
 			.some(w => PRODUCT_FAMILY_WORDS.has(w));
 		const isProductInfoQuestion = !ragContext && userNamesProduct;
 
-		return this.openai
+		const reply = await this.openai
 			.generateReply({
 				userMessage: text,
 				intent: 'general_question',
@@ -2071,6 +2071,29 @@ export class IntentHandlerService {
 				() =>
 					'No pude procesar esa consulta en este momento. ¿Le puedo ayudar con algo más del producto?',
 			);
+
+		// Sin FAQ ni ficha, Gema respondió con conocimiento general o se disculpó.
+		// Se registra para que el panel y el informe muestren lo que la base de
+		// respuestas no cubre: es la materia prima para ampliar las FAQ.
+		if (!ragContext) {
+			this.logService
+				.logQuery({
+					phoneNumber: ctx.phoneNumber,
+					botPhoneNumberId: ctx.botPhoneNumberId,
+					rawText: text,
+					searchTerms: [],
+					productFound: false,
+					suggestionsShown: false,
+					replyText: reply,
+					countryPrefix: null,
+					queryType: 'general_question',
+				})
+				.catch(err =>
+					console.error('[WhatsApp Agent] Error saving question log:', err),
+				);
+		}
+
+		return reply;
 	};
 
 	private handleIntentProductFollowup = async (

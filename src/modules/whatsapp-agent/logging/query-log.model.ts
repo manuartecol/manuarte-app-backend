@@ -1,6 +1,13 @@
 import { DataTypes, Model } from 'sequelize';
 import { sequelize } from '../../../config/database';
 
+/**
+ * `product_search`: búsqueda de producto en el catálogo.
+ * `general_question`: pregunta general que Gema respondió sin una FAQ ni una
+ * ficha que la respaldara.
+ */
+export type QueryType = 'product_search' | 'general_question';
+
 export class WhatsAppQueryLogModel extends Model {
 	public id!: string;
 	public phoneNumber!: string;
@@ -11,6 +18,7 @@ export class WhatsAppQueryLogModel extends Model {
 	public suggestionsShown!: boolean;
 	public replyText!: string;
 	public countryPrefix!: string | null;
+	public queryType!: QueryType;
 }
 
 WhatsAppQueryLogModel.init(
@@ -55,6 +63,11 @@ WhatsAppQueryLogModel.init(
 		countryPrefix: {
 			type: DataTypes.STRING(10),
 			allowNull: true,
+		},
+		queryType: {
+			type: DataTypes.STRING(32),
+			allowNull: false,
+			defaultValue: 'product_search',
 		},
 		createdDate: {
 			type: DataTypes.DATE,

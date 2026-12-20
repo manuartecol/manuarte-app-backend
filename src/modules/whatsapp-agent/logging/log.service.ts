@@ -2,7 +2,7 @@ import {
 	WhatsAppMessageLogModel,
 	MessageSource,
 } from './message-log.model';
-import { WhatsAppQueryLogModel } from './query-log.model';
+import { WhatsAppQueryLogModel, QueryType } from './query-log.model';
 import { WhatsAppErrorLogModel } from './error-log.model';
 
 export class WhatsAppLogService {
@@ -80,6 +80,7 @@ export class WhatsAppLogService {
 		suggestionsShown: boolean;
 		replyText: string;
 		countryPrefix: string | null;
+		queryType?: QueryType;
 	}) {
 		await WhatsAppQueryLogModel.create({
 			phoneNumber: data.phoneNumber,
@@ -90,6 +91,7 @@ export class WhatsAppLogService {
 			suggestionsShown: data.suggestionsShown,
 			replyText: data.replyText,
 			countryPrefix: data.countryPrefix,
+			queryType: data.queryType ?? 'product_search',
 		});
 		console.log(
 			`[WhatsAppLogService] Query log saved for ${data.phoneNumber} — found: ${data.productFound}, suggestions: ${data.suggestionsShown}`,
