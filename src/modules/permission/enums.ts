@@ -77,3 +77,7 @@ export enum BankTransferPermissions {
 	BANK_TRANSFER_MOVEMENTS_CREATE = 'bank-transfer-movements-create',
 	BANK_TRANSFER_MOVEMENTS_ANNUL = 'bank-transfer-movements-annul',
 }
+
+export enum WhatsAppConversationPermissions {
+	WHATSAPP_CONVERSATION_READ = 'whatsapp-conversation-read',
+}
