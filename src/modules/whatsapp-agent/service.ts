@@ -108,10 +108,10 @@ export class WhatsAppAgentService {
 	 * IA promete "enseguida le atienden" un domingo por la noche y el cliente se
 	 * queda en silencio hasta que alguien abra.
 	 */
-	private offHoursHandoffNote = (): string =>
-		isWithinOfficeHours()
+	private offHoursHandoffNote = (botPhoneNumberId: string): string =>
+		isWithinOfficeHours(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
 			? ''
-			: `\n\n⏰ Nuestro equipo está fuera de horario ahora mismo (L–V 8–18h, Sáb 8–14h), pero verán su mensaje y le responderán a la brevedad.`;
+			: '\n\n⏰ En este momento nuestro equipo no está disponible, pero verá su mensaje y le responderá apenas vuelva a atender.';
 
 	/**
 	 * Al devolver la conversación a la IA, su hilo de diálogo ya no vale: el
@@ -933,7 +933,7 @@ export class WhatsAppAgentService {
 		) {
 			const handoffReply =
 				'Con gusto le comunico con una persona del equipo. Dejo aquí la conversación para que le atiendan. 🙌' +
-				this.offHoursHandoffNote();
+				this.offHoursHandoffNote(botPhoneNumberId);
 
 			session.lastBotMessage = handoffReply;
 			await saveSession(botPhoneNumberId, phoneNumber, session);
@@ -1387,7 +1387,7 @@ export class WhatsAppAgentService {
 		// cerrada, no prometemos atención inmediata.
 		const replyText =
 			intent === 'human_handoff' && handlerReply
-				? handlerReply + this.offHoursHandoffNote()
+				? handlerReply + this.offHoursHandoffNote(botPhoneNumberId)
 				: handlerReply;
 
 		// Marcar que el bot ya se presentó como Gema (solo si es el primer contacto real)

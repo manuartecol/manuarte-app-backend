@@ -1,4 +1,10 @@
-import { toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone, toZonedTime } from 'date-fns-tz';
+import {
+	CO_HOLIDAYS,
+	CO_HOLIDAYS_COVERED_UNTIL,
+	OFFICE_HOURS,
+} from './constants';
+import type { LineIsoCode } from './lines';
 
 export function normalizeText(text: string): string {
 	return text
@@ -206,20 +212,36 @@ export function getTimeGreeting(): 'Buenos días' | 'Buenas tardes' | 'Buenas no
 	return 'Buenas noches';
 }
 
-export function isWithinOfficeHours(): boolean {
-	const now = toZonedTime(new Date(), 'America/Bogota');
-	const day = now.getDay(); // 0=Dom, 1=Lun, ..., 6=Sáb
-	const hour = now.getHours();
-	const minute = now.getMinutes();
-	const timeInMinutes = hour * 60 + minute;
+let holidaysExpiredWarned = false;
 
-	if (day >= 1 && day <= 5) {
-		// Lunes a Viernes: 8:00–18:00
-		return timeInMinutes >= 8 * 60 && timeInMinutes < 18 * 60;
+/** Festivo de Colombia en la fecha de Bogotá de `date`. */
+export function isColombianHoliday(date: Date = new Date()): boolean {
+	const ymd = formatInTimeZone(date, 'America/Bogota', 'yyyy-MM-dd');
+	if (ymd > CO_HOLIDAYS_COVERED_UNTIL && !holidaysExpiredWarned) {
+		holidaysExpiredWarned = true;
+		console.warn(
+			`[WhatsApp Agent] ⚠️  CO_HOLIDAYS only covers until ${CO_HOLIDAYS_COVERED_UNTIL}: holidays are no longer recognized. Add the new year in whatsapp-agent/constants.ts.`,
+		);
 	}
-	if (day === 6) {
-		// Sábado: 8:00–14:00
-		return timeInMinutes >= 8 * 60 && timeInMinutes < 14 * 60;
-	}
-	return false; // Domingo cerrado
+	return CO_HOLIDAYS.has(ymd);
+}
+
+/**
+ * Si la tienda de la línea está abierta. Domingo y, en Colombia, festivo =
+ * cerrado. Sin línea conocida se usa el horario de Colombia, que es la que
+ * atiende Gema. `date` es opcional solo para poder probar una hora concreta.
+ */
+export function isWithinOfficeHours(
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): boolean {
+	const hours = OFFICE_HOURS[isoCode] ?? OFFICE_HOURS.CO;
+	if (hours.usesColombianHolidays && isColombianHoliday(date)) return false;
+
+	const now = toZonedTime(date, hours.timeZone);
+	const day = now.getDay(); // 0=Dom, 1=Lun, ..., 6=Sáb
+	const minutes = now.getHours() * 60 + now.getMinutes();
+	const range =
+		day >= 1 && day <= 5 ? hours.weekdays : day === 6 ? hours.saturday : null;
+	return !!range && minutes >= range.open && minutes < range.close;
 }

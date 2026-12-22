@@ -256,8 +256,9 @@ export class MediaHandlerService {
 
 		await saveSession(botPhoneNumberId, phoneNumber, session);
 
-		const offHoursNote = !isWithinOfficeHours()
-			? '\n\n⏰ Nuestro equipo está fuera de horario ahora mismo (L–V 8–18h, Sáb 8–14h), pero recibirán su pedido y le contactarán a la brevedad.'
+		// Sin citar el horario: en un festivo o un domingo se contradiría.
+		const offHoursNote = !isWithinOfficeHours(line?.isoCode)
+			? '\n\n⏰ En este momento nuestro equipo no está disponible, pero recibirá su pedido y le contactará apenas vuelva a atender.'
 			: '';
 
 		const reply =
