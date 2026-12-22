@@ -148,9 +148,10 @@ export class DocsWhatsAppDeliveryService {
 	};
 
 	/**
-	 * Devuelve false solo cuando la plantilla de la línea no está disponible,
-	 * para que el documento salga por el número de documentos. Cualquier otro
-	 * fallo sube, igual que antes: el vendedor debe saber que no llegó.
+	 * Devuelve false cuando el documento debe salir por el número de documentos:
+	 * la plantilla de la línea no está disponible, o la línea tiene las
+	 * plantillas apagadas y la ventana de 24 h está cerrada. Cualquier otro fallo
+	 * sube, igual que antes: el vendedor debe saber que no llegó.
 	 */
 	private sendThroughLine = async (
 		line: WhatsAppLine,
@@ -158,11 +159,6 @@ export class DocsWhatsAppDeliveryService {
 	): Promise<boolean> => {
 		const phone = normalizePhone(doc.recipientPhone);
 		const name = greetingName(doc.customerName);
-		const mediaId = await this.whatsAppService.uploadMedia(
-			doc.buffer,
-			doc.filename,
-			line.phoneNumberId,
-		);
 
 		const lastCustomerAt = await this.logService.getLastCustomerMessageAt(
 			phone,
@@ -171,6 +167,19 @@ export class DocsWhatsAppDeliveryService {
 		const windowOpen =
 			!!lastCustomerAt &&
 			Date.now() - lastCustomerAt.getTime() < CUSTOMER_WINDOW_MS;
+
+		if (!windowOpen && !line.templatesEnabled) {
+			console.log(
+				`[Docs WhatsApp] Templates off on line ${line.isoCode} and window closed for ${phone}; using the documents number.`,
+			);
+			return false;
+		}
+
+		const mediaId = await this.whatsAppService.uploadMedia(
+			doc.buffer,
+			doc.filename,
+			line.phoneNumberId,
+		);
 
 		let messageId: string | null = null;
 		let sent = false;
@@ -198,6 +207,10 @@ export class DocsWhatsAppDeliveryService {
 				);
 			}
 		}
+
+		// Meta cerró la ventana antes de lo que dice el log y la línea no puede
+		// usar plantillas: mismo camino que con la ventana cerrada.
+		if (!sent && !line.templatesEnabled) return false;
 
 		if (!sent) {
 			try {

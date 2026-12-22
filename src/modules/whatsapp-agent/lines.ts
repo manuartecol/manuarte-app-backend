@@ -21,6 +21,13 @@ export interface WhatsAppLine {
 	allowlistEnabled: boolean;
 	allowlist: string[];
 	/**
+	 * Si la línea puede enviar plantillas, que Meta cobra. En `false`, los PDF del
+	 * panel fuera de las 24 h salen por el número de documentos. Mientras la WABA
+	 * de la línea no pueda pagar, Meta las acepta y luego no las entrega
+	 * (131042), así que el vendedor creería que el PDF llegó.
+	 */
+	templatesEnabled: boolean;
+	/**
 	 * Números internos a los que la IA nunca responde, sea cual sea el modo:
 	 * el de cualquier línea registrada y los de tienda que reciben las copias
 	 * en PDF. Se calcula una vez conocidas todas las líneas, porque una línea
@@ -36,6 +43,7 @@ const buildLine = (
 	shopSlug: string,
 	allowlistEnabled: string,
 	allowlist: string,
+	templatesEnabled: string,
 ): Omit<WhatsAppLine, 'denylist'> => ({
 	isoCode,
 	phoneNumberId: phoneNumberId.trim(),
@@ -45,6 +53,7 @@ const buildLine = (
 	// no soltarla sobre todos los clientes.
 	allowlistEnabled: allowlistEnabled !== 'false',
 	allowlist: parsePhoneList(allowlist),
+	templatesEnabled: templatesEnabled !== 'false',
 });
 
 const CONFIGURED_LINES: Omit<WhatsAppLine, 'denylist'>[] = [
@@ -55,6 +64,7 @@ const CONFIGURED_LINES: Omit<WhatsAppLine, 'denylist'>[] = [
 		ENV.WHATSAPP_LINE_CO_SHOP_SLUG,
 		ENV.WHATSAPP_LINE_CO_AI_ALLOWLIST_ENABLED,
 		ENV.WHATSAPP_LINE_CO_AI_ALLOWLIST,
+		ENV.WHATSAPP_LINE_CO_TEMPLATES_ENABLED,
 	),
 	buildLine(
 		'EC',
@@ -63,6 +73,7 @@ const CONFIGURED_LINES: Omit<WhatsAppLine, 'denylist'>[] = [
 		ENV.WHATSAPP_LINE_EC_SHOP_SLUG,
 		ENV.WHATSAPP_LINE_EC_AI_ALLOWLIST_ENABLED,
 		ENV.WHATSAPP_LINE_EC_AI_ALLOWLIST,
+		ENV.WHATSAPP_LINE_EC_TEMPLATES_ENABLED,
 	),
 ];
 
@@ -139,6 +150,7 @@ export const logRegisteredLines = () => {
 			`[WhatsApp Agent] Line ${line.isoCode} registered: phoneNumberId=${line.phoneNumberId}, ` +
 				`businessPhone=${line.businessPhone}, shop=${line.shopSlug}, ` +
 				`allowlist=${line.allowlistEnabled ? `${line.allowlist.length} number(s)` : 'disabled'}, ` +
+				`templates=${line.templatesEnabled ? 'on' : 'off (PDFs outside 24 h go through the documents number)'}, ` +
 				`denylist=${line.denylist.join(', ')}`,
 		);
 	}
