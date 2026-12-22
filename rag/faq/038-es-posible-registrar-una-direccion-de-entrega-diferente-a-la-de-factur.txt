@@ -1,0 +1,2 @@
+<!-- rag-doc: FAQ - ¿Es posible registrar una dirección de entrega diferente a la de facturación? -->
+¡Por supuesto! En nuestra plataforma tienes la total libertad de gestionar múltiples direcciones según tus necesidades. Al momento de finalizar tu compra, el sistema te permitirá ingresar los datos de la ubicación exacta donde deseas recibir tus materiales y, de forma separada, registrar los datos fiscales o personales correspondientes a la emisión de tu factura.

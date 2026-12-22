@@ -23,8 +23,11 @@ npm run generate:migration -- <name>       # scaffold a new migration
 npm run seed:all
 npm run seed -- <seeder-file>
 
-# Load RAG documents into pgvector
+# Sync RAG documents (rag/) into pgvector: dry run by default
 npm run rag:load
+npm run rag:load -- --apply
+npm run migrate:env -- staging rag:load   # remote: preview, confirm, apply
+npm run migrate:env -- staging rag:load -Prune   # also delete rows no longer in rag/
 
 # No test suite — test script exits with error
 ```
@@ -100,7 +103,9 @@ No automated test suite. `npm run wa:replay -- <fixture>` POSTs a real-shaped pa
 
 ### RAG System (`src/modules/rag-docs/`)
 
-Product datasheets and FAQs are stored as text with pgvector embeddings in the `rag_docs` table. `RagDocService.search()` performs cosine-similarity queries using `pgvector`'s `<=>` operator. Documents are loaded with `npm run rag:load` (reads from `data/`). Similarity threshold: 0.6 (0.38 for FAQ-only fallback).
+Product datasheets and FAQs are stored as text with pgvector embeddings in the `rag_docs` table. `RagDocService.search()` performs cosine-similarity queries using `pgvector`'s `<=>` operator. Thresholds: 0.6 by default, 0.5 for `general_question` (local constant in `intent-handler.service.ts`), 0.38 for the FAQ-only fallback.
+
+The source of truth is `rag/` (one `.txt` per FAQ in `rag/faq/`, one per datasheet in `rag/datasheet/`, each document preceded by `<!-- rag-doc: <exact title> -->`); the title is the key. It was exported from the database on 2026-12-22 after the original loader and source files were lost. `scripts/load-rag-docs.js` only writes what is new or changed; rows missing from `rag/` (a renamed title, a datasheet re-split into other parts) are reported and deleted only with `--prune` (`-Prune` in `migrate:env`), at most 10 per run so a missing folder cannot wipe the table. Gema reads only the database, never `rag/`: a change does nothing until it is loaded in each environment. Embeddings: a datasheet's is the embedding of its content, so editing it re-embeds; an FAQ's original embedding is an average over the question and paraphrases that cannot be reproduced, so editing an FAQ answer keeps the embedding and only a new FAQ gets one (from the question).
 
 ### Multi-country payment integrations
 

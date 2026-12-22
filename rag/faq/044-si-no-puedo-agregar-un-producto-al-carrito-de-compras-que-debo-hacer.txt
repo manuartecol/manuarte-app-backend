@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - Si no puedo agregar un producto al carrito de compras, ¿qué debo hacer? -->
+Si la plataforma no te permite seleccionar un artículo, significa que el producto se encuentra temporalmente agotado o sin inventario disponible. Para conocer la fecha estimada de reabastecimiento, te invitamos a comunicarte con nuestro equipo de servicio al cliente a través de nuestras líneas de atención.
+Adicionalmente, en el detalle de cada producto encontrarás la opción de registrar tu correo electrónico. De esta manera, nuestro sistema te enviará una notificación automática en el instante exacto en que tengamos existencias nuevamente en la tienda virtual.

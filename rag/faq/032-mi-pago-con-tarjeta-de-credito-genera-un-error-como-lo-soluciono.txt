@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - Mi pago con tarjeta de crédito genera un error, ¿cómo lo soluciono? -->
+Cuando una transacción con tarjeta es rechazada, la restricción proviene directamente de tu entidad financiera. Te sugerimos comunicarte con tu banco para verificar que la tarjeta esté habilitada para compras en línea o que cuentes con el cupo necesario.
+Si el inconveniente continúa, puedes seleccionar cualquiera de las otras alternativas de pago disponibles en nuestra plataforma. En caso de que desees confirmar el estado de tu transacción o requieras ayuda inmediata, escríbenos directamente a nuestra línea de atención para darte una solución rápida.

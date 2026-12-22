@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - ¿Qué diámetro de mecha tengo que utilizar? -->
+Depende del ancho de tu envase; un diámetro mayor o un envase de yeso grande requiere una mecha más gruesa o doble.
+Si la mecha es muy delgada, creará un túnel y dejará cera sin quemar en las paredes del recipiente; si es muy gruesa, producirá una llama alta y peligrosa. Te recomendamos realizar pruebas de quemado en tus recipientes  para hallar el grosor de pabilo exacto.

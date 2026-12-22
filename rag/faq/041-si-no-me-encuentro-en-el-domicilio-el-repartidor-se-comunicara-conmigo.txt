@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - ¿Si no me encuentro en el domicilio, ¿el repartidor se comunicará conmigo por teléfono? -->
+No, las empresas de mensajería no tienen la obligación de realizar llamadas telefónicas previas a la entrega. En algunas ocasiones, los transportadores intentan comunicarse si no encuentran a nadie en la dirección, pero esto depende totalmente de la política interna de cada empresa de envíos.
+Es importante tener en cuenta que el servicio de distribución, los horarios de entrega y el contacto directo con el destinatario son responsabilidad exclusiva de la operadora logística seleccionada. Manuarte Colombia no tiene control ni injerencia sobre las rutas o los protocolos de los repartidores una vez el paquete es entregado a la transportadora.

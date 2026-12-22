@@ -1,0 +1,2 @@
+<!-- rag-doc: FAQ - ¿Si somos una entidad pública o corporativa, ¿es posible recibir la mercancía antes de realizar el pago? -->
+No, en Manuarte Colombia manejamos una política de despacho previo pago. Esto significa que ningún pedido es programado para envío ni sale de nuestras instalaciones sin que el valor total de la compra haya sido cancelado y debidamente confirmado en nuestro sistema, sin excepción de la naturaleza del cliente.

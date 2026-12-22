@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - ¿Cómo puedo obtener la factura de mi compra? -->
+En Manuarte Colombia respaldamos cada uno de tus pedidos con su respectivo comprobante de compra digital. Todas tus facturas quedan almacenadas de forma segura directamente en tu perfil de usuario dentro de nuestra plataforma.
+Para consultarlas o descargarlas en cualquier momento, solo debes iniciar sesión ingresando a la sección "Mi Cuenta" con tu correo electrónico y contraseña. Una vez allí, dirígete al apartado "Historial de Pedidos", donde tendrás acceso completo a todo tu registro de compras y podrás descargar los archivos en formato PDF cuando lo requieras.

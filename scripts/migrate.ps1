@@ -21,6 +21,8 @@
     npm run migrate:env -- staging status    solo ver qué hay pendiente
     npm run migrate:env -- staging migrate:undo
     npm run migrate:env -- staging seed 20261103123000-insert-variant-catalog.js
+    npm run migrate:env -- staging rag:load   FAQ y fichas desde rag/ (ver el script)
+    npm run migrate:env -- staging rag:load -Prune   además borra lo que ya no está en rag/
 #>
 [CmdletBinding()]
 param(
@@ -29,12 +31,15 @@ param(
 	[string]$Environment,
 
 	[Parameter(Position = 1)]
-	[ValidateSet('migrate', 'migrate:undo', 'seed', 'seed:all', 'status')]
+	[ValidateSet('migrate', 'migrate:undo', 'seed', 'seed:all', 'status', 'rag:load')]
 	[string]$Command = 'migrate',
 
 	# Solo para 'seed': el archivo de seeders/ que se va a correr
 	[Parameter(Position = 2)]
-	[string]$Seeder
+	[string]$Seeder,
+
+	# Solo para 'rag:load': borra de la base los documentos que ya no están en rag/
+	[switch]$Prune
 )
 
 $ErrorActionPreference = 'Stop'
@@ -145,9 +150,18 @@ if ($Command -eq 'seed') {
 	}
 }
 
+if ($Prune -and $Command -ne 'rag:load') {
+	Write-Host ''
+	Write-Host '  -Prune only applies to rag:load.' -ForegroundColor Red
+	Write-Host ''
+	exit 1
+}
+$ragFlags = if ($Prune) { @('--prune') } else { @() }
+
 # Qué se va a ejecutar de verdad, ya resuelto, para imprimirlo y para correrlo
 $runArgs = switch ($Command) {
 	'status' { $null }
+	'rag:load' { @('run', 'rag:load', '--', '--apply') + $ragFlags }
 	'seed' { @('run', 'seed', '--', $Seeder) }
 	default { @('run', $Command) }
 }
@@ -200,14 +214,32 @@ try {
 	$exitCode = $LASTEXITCODE
 
 	# Después, qué migraciones se van a aplicar. Nada se ejecuta a ciegas.
+	$nothingToLoad = $false
 	if ($exitCode -eq 0) {
 		Write-Host ''
-		Write-Host '=== pending migrations ===' -ForegroundColor Cyan
-		npx sequelize-cli db:migrate:status
-		$exitCode = $LASTEXITCODE
+		# Para rag:load, el equivalente es la simulación: qué documentos se van a
+		# crear, cambiar o borrar, sin escribir nada.
+		if ($Command -eq 'rag:load') {
+			Write-Host '=== rag docs to load (dry run) ===' -ForegroundColor Cyan
+			$preview = node scripts/load-rag-docs.js @ragFlags 2>&1
+			$exitCode = $LASTEXITCODE
+			$preview | ForEach-Object { Write-Host $_ }
+			# Sin nada que cargar no se pide confirmación: teclear la palabra
+			# para una acción vacía solo entrena a teclearla sin leer.
+			$nothingToLoad = ($preview -join "`n") -match 'Nothing to load'
+		}
+		else {
+			Write-Host '=== pending migrations ===' -ForegroundColor Cyan
+			npx sequelize-cli db:migrate:status
+			$exitCode = $LASTEXITCODE
+		}
 	}
 
-	if ($exitCode -eq 0 -and $Command -ne 'status') {
+	if ($exitCode -eq 0 -and $nothingToLoad) {
+		Write-Host ''
+		Write-Host 'Nothing was run.' -ForegroundColor Yellow
+	}
+	elseif ($exitCode -eq 0 -and $Command -ne 'status') {
 		Write-Host ''
 		$answer = Read-Host "Type '$($target.Keyword)' to run 'npm $($runArgs -join ' ')' against $($target.Label)"
 		if ($answer -eq $target.Keyword) {
@@ -221,7 +253,7 @@ try {
 		}
 	}
 	elseif ($exitCode -ne 0) {
-		Write-Host 'Could not reach the target. Nothing was run.' -ForegroundColor Red
+		Write-Host 'Target check or dry run failed. Nothing was run.' -ForegroundColor Red
 	}
 }
 finally {

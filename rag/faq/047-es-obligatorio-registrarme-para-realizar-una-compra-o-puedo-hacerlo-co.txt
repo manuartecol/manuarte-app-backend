@@ -1,0 +1,2 @@
+<!-- rag-doc: FAQ - ¿Es obligatorio registrarme para realizar una compra o puedo hacerlo como invitado? -->
+No, en Manuarte Colombia no necesitas crear una cuenta de forma obligatoria para realizar tus pedidos. Puedes navegar por la tienda, añadir tus materiales directamente al carrito y proceder al pago como invitado. Solo al momento de finalizar la transacción, el sistema te solicitará los datos esenciales de facturación y la dirección exacta para gestionar el despacho de tus productos de manera exitosa.

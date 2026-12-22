@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - ¿Por qué las velas botan humo? -->
+Ocurre por usar una mecha demasiado gruesa o larga, por exceso de fragancia o por corrientes de aire directas.
+Cuando la mecha es muy larga, la combustión se vuelve ineficiente y genera partículas de hollín negro en el aire. Recomienda siempre a tus clientes recortar la punta de la mecha a unos 5 mm antes de cada encendido para mantener una llama limpia y controlada.

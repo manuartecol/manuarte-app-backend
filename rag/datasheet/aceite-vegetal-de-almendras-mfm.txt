@@ -1,0 +1,48 @@
+<!-- rag-doc: F.T. ACEITE VEGETAL DE ALMENDRAS MFM [1/3] -->
+F.T. ACEITE VEGETAL DE ALMENDRAS MFM
+
+IDENTIFICACIÓN
+
+Producto: Aceite de Almendras
+CAS: 8007-69-0
+EINECS: 291-061-4
+
+<!-- rag-doc: F.T. ACEITE VEGETAL DE ALMENDRAS MFM [2/3] -->
+F.T. ACEITE VEGETAL DE ALMENDRAS MFM
+
+PROPIEDADES FÍSICO-QUÍMICAS
+
+Apariencia
+Color
+Olor
+Sabor
+Densidad 20 °C (g/cm3)
+Punto de ebullición (°C)
+Punto de inflamación (°C)
+Viscosidad 40 °C (mm2/s )
+Solubilidad
+Líquido viscoso
+Amarillo pálido
+Característico de almendras, ligeramente
+grasoso
+Característico
+0.866 – 0.906
+> 316
+> 300
+14.3 – 14.5
+Insoluble en agua
+
+<!-- rag-doc: F.T. ACEITE VEGETAL DE ALMENDRAS MFM [3/3] -->
+F.T. ACEITE VEGETAL DE ALMENDRAS MFM
+
+ESTABILIDAD Y AMALCENAMIENTO
+
+Se recomienda guardar en envases bien cerrados en un lugar fresco y seco,
+alejado de la luz, el calor y de fuentes de ignición. Se consideran 24 meses o más
+de vida útil cuando se almacena en las condiciones antes mencionadas, sin
+embargo, se deberá controlar la calidad antes de usar.
+Fecha de revisión: 2018-06-26
+La información contenida aquí es una recopilación de los datos de la ficha técnica de nuestro proveedor/The information content on
+this document is provided by the data sheet of the supplier.
+
+-- 1 of 1 --

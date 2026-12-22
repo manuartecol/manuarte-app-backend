@@ -1,0 +1,3 @@
+<!-- rag-doc: FAQ - ¿Recibiré un número de seguimiento para rastrear mi pedido? -->
+¡Así es! El mismo día en que tu paquete sea despachado y entregado a la transportadora, te notificaremos los datos correspondientes para su control. Con esta información podrás verificar el estado y la ruta de tu envío en tiempo real a través de las plataformas oficiales de la empresa de mensajería.
+Si por alguna razón transcurre el tiempo estimado de despacho y no has recibido tu número de guía, por favor ponte en contacto con nosotros escribiéndonos a nuestros canales de atención para proporcionártelo de inmediato y ayudarte con el rastreo.

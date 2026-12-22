@@ -1,0 +1,2 @@
+<!-- rag-doc: FAQ - ¿Es posible modificar mi correo electrónico? -->
+En nuestra plataforma, los datos de facturación y contacto se ingresan de forma independiente en cada proceso de compra, por lo que no es necesario realizar una modificación interna. Si deseas utilizar una dirección de correo electrónico diferente para recibir tus confirmaciones, notificaciones de despacho y facturas digitales, simplemente asegúrate de escribir tu nuevo correo electrónico en el formulario de contacto al momento de finalizar tu siguiente pedido.
