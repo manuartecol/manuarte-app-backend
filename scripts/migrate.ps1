@@ -156,7 +156,9 @@ if ($Prune -and $Command -ne 'rag:load') {
 	Write-Host ''
 	exit 1
 }
-$ragFlags = if ($Prune) { @('--prune') } else { @() }
+# @(...) mantiene un arreglo: con un solo elemento, `if` lo devolvería como
+# string y el splat lo pasaría a node letra por letra ("-", "-", "p", ...).
+$ragFlags = @(if ($Prune) { '--prune' })
 
 # Qué se va a ejecutar de verdad, ya resuelto, para imprimirlo y para correrlo
 $runArgs = switch ($Command) {
@@ -221,6 +223,9 @@ try {
 		# crear, cambiar o borrar, sin escribir nada.
 		if ($Command -eq 'rag:load') {
 			Write-Host '=== rag docs to load (dry run) ===' -ForegroundColor Cyan
+			# Al capturar la salida, PowerShell la decodifica con la página de
+			# códigos de la consola: sin UTF-8, "¿" sale como "┬┐".
+			[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 			$preview = node scripts/load-rag-docs.js @ragFlags 2>&1
 			$exitCode = $LASTEXITCODE
 			$preview | ForEach-Object { Write-Host $_ }
