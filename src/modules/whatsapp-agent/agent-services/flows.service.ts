@@ -20,6 +20,8 @@ import { stripCallingCode, isFarewellOnly } from '../helpers/intent-detection';
 import { mapCartToQuoteItems } from '../helpers/cart-helpers';
 import { CartItem, CollectionFlow, UserSession } from '../types';
 
+type CityCandidate = { id: number; name: string; regionName: string };
+
 const PAYMENT_QR_CO_IMAGE = fs.readFileSync(
 	path.resolve(__dirname, '../../../../src/assets/QR-Bancolombia-Manuarte.jpg'),
 );
@@ -206,6 +208,7 @@ export class FlowsService {
 		currency: string,
 		confirmationIntent: string,
 		confirmationContextKey: 'quoteFlowData' | 'purchaseFlowData',
+		isoCode: string,
 	): Promise<string | null> => {
 		const getConfirmCtx = () =>
 			confirmationContextKey === 'quoteFlowData'
@@ -265,31 +268,14 @@ export class FlowsService {
 
 			if (!cityText) return '¿Y en qué ciudad estás?';
 
-			const cityResult = await this.cityService.search(cityText);
-			let cityResults = cityResult?.cities ?? [];
+			const resolved = await this.resolveCity(cityText, isoCode, true);
 
-			// Fallback: "Fundacion Magdalena" won't match city "Fundacion" directly.
-			// Try each word individually and deduplicate by id.
-			if (cityResults.length === 0 && cityText.trim().includes(' ')) {
-				const words = cityText.trim().split(/\s+/);
-				const perWordResults = await Promise.all(
-					words.map(w => this.cityService.search(w).then(r => r?.cities ?? [])),
-				);
-				const seen = new Set<number>();
-				cityResults = perWordResults.flat().filter(c => {
-					const id = c.dataValues.id;
-					if (seen.has(id)) return false;
-					seen.add(id);
-					return true;
-				});
-			}
-
-			if (cityResults.length === 0) {
+			if (!resolved.city && resolved.candidates.length === 0) {
 				return `No encontré la ciudad "${cityText}". ¿Puedes escribirla de nuevo?`;
 			}
 
-			if (cityResults.length === 1) {
-				const city = cityResults[0].dataValues;
+			if (resolved.city) {
+				const city = resolved.city;
 				flow.collectedData.cityId = city.id;
 				flow.collectedData.cityName = `${city.name}, ${city.regionName}`;
 				flow.step = 'awaiting_confirmation';
@@ -304,51 +290,14 @@ export class FlowsService {
 					.catch(() => '¿Confirmo con estos datos?');
 			}
 
-			flow.cityCandidates = cityResults.slice(0, 5).map(c => {
-				const d = c.dataValues;
-				return { id: d.id, name: d.name, regionName: d.regionName };
-			});
+			flow.cityCandidates = resolved.candidates;
 			flow.step = 'awaiting_city_selection';
-
-			return await this.openai
-				.generateReply({
-					userMessage: text,
-					intent: 'awaiting_city_selection',
-					cityCandidates: flow.cityCandidates.map((c, i) => ({
-						index: i + 1,
-						name: c.name,
-						region: c.regionName,
-					})),
-				})
-				.catch(() => {
-					const list = flow
-						.cityCandidates!.map(
-							(c, i) => `${i + 1}. ${c.name}, ${c.regionName}`,
-						)
-						.join('\n');
-					return `Encontré varias opciones:\n${list}\n¿Cuál es la suya?`;
-				});
+			return this.cityQuestion(resolved.candidates);
 		}
 
 		if (flow.step === 'awaiting_city_selection') {
 			const candidates = flow.cityCandidates ?? [];
-			const selectionMatch = normalizedText.match(/^(\d+)$/);
-			const selectedIdx = selectionMatch
-				? parseInt(selectionMatch[1], 10) - 1
-				: -1;
-
-			let selected:
-				| { id: number; name: string; regionName: string }
-				| undefined;
-			if (selectedIdx >= 0 && selectedIdx < candidates.length) {
-				selected = candidates[selectedIdx];
-			} else {
-				selected = candidates.find(
-					c =>
-						normalizeText(c.name).includes(normalizedText) ||
-						normalizedText.includes(normalizeText(c.name)),
-				);
-			}
+			const selected = this.pickCityCandidate(candidates, normalizedText);
 
 			if (selected) {
 				flow.collectedData = {
@@ -369,13 +318,141 @@ export class FlowsService {
 					.catch(() => '¿Confirmo con estos datos?');
 			}
 
-			const list = candidates
-				.map((c, i) => `${i + 1}. ${c.name}, ${c.regionName}`)
-				.join('\n');
-			return `No entendí su selección. Elija el número:\n${list}`;
+			return `No le entendí. ${this.cityQuestion(candidates)}`;
 		}
 
 		return null;
+	};
+
+	/**
+	 * Resuelve la ciudad que escribió el cliente. Solo considera ciudades del país
+	 * de la línea, y si una sola se llama exactamente como lo escrito, la toma sin
+	 * preguntar: "Cartagena" es Cartagena (Bolívar); quien se refiere a Cartagena
+	 * del Chairá lo escribe así. Solo pregunta cuando el nombre exacto se repite
+	 * (Barbosa en Antioquia y en Santander) o cuando lo escrito no coincide
+	 * exactamente con ninguna.
+	 */
+	private resolveCity = async (
+		cityText: string,
+		isoCode: string,
+		perWordFallback = false,
+	): Promise<{ city?: CityCandidate; candidates: CityCandidate[] }> => {
+		const toCandidates = (
+			cities: Awaited<ReturnType<CityService['search']>>['cities'],
+		) =>
+			(cities ?? []).map(c => {
+				const d = c.dataValues as unknown as CityCandidate & {
+					countryIsoCode?: string;
+				};
+				return {
+					id: d.id,
+					name: d.name,
+					regionName: d.regionName,
+					countryIsoCode: d.countryIsoCode,
+				};
+			});
+
+		let found = toCandidates((await this.cityService.search(cityText))?.cities);
+
+		// Fallback: "Fundacion Magdalena" won't match city "Fundacion" directly.
+		// Try each word individually and deduplicate by id.
+		if (
+			found.length === 0 &&
+			perWordFallback &&
+			cityText.trim().includes(' ')
+		) {
+			const words = cityText.trim().split(/\s+/);
+			const perWord = await Promise.all(
+				words.map(w => this.cityService.search(w).then(r => r?.cities)),
+			);
+			const seen = new Set<number>();
+			found = perWord.flatMap(toCandidates).filter(c => {
+				if (seen.has(c.id)) return false;
+				seen.add(c.id);
+				return true;
+			});
+		}
+
+		const inCountry = found.filter(c => c.countryIsoCode === isoCode);
+		const pool = (inCountry.length > 0 ? inCountry : found).map(
+			({ id, name, regionName }) => ({ id, name, regionName }),
+		);
+
+		const target = normalizeText(cityText);
+
+		// Ciudad y departamento juntos ("Fundacion Magdalena", "Cartagena Bolivar"):
+		// la que tiene las dos palabras en lo escrito.
+		const withRegion = pool.filter(
+			c =>
+				target.includes(normalizeText(c.name)) &&
+				target.includes(normalizeText(c.regionName)),
+		);
+		if (withRegion.length === 1) return { city: withRegion[0], candidates: [] };
+
+		const exact = pool.filter(c => normalizeText(c.name) === target);
+		if (exact.length === 1) return { city: exact[0], candidates: [] };
+		if (exact.length > 1) return { candidates: exact.slice(0, 5) };
+		if (pool.length === 1) return { city: pool[0], candidates: [] };
+		return { candidates: pool.slice(0, 5) };
+	};
+
+	/** Pregunta fija con las opciones: no la redacta la IA, que a veces las omite. */
+	private cityQuestion = (candidates: CityCandidate[]): string => {
+		const [a, b] = candidates;
+		if (candidates.length === 2) {
+			return normalizeText(a.name) === normalizeText(b.name)
+				? `¿${a.name} de ${a.regionName} o de ${b.regionName}?`
+				: `¿${a.name} (${a.regionName}) o ${b.name} (${b.regionName})?`;
+		}
+		const list = candidates
+			.map((c, i) => `${i + 1}. ${c.name}, ${c.regionName}`)
+			.join('\n');
+		return `¿Cuál es su ciudad?\n${list}`;
+	};
+
+	/**
+	 * Interpreta la respuesta a cityQuestion: número, ordinal ("la primera"),
+	 * departamento ("la de Antioquia") o nombre de la ciudad.
+	 */
+	private pickCityCandidate = (
+		candidates: CityCandidate[],
+		normalizedText: string,
+	): CityCandidate | undefined => {
+		const t = normalizedText.trim();
+		if (!t || candidates.length === 0) return undefined;
+
+		const num = t.match(/^(\d+)$/);
+		if (num) return candidates[parseInt(num[1], 10) - 1];
+
+		const ordinals = ['primer', 'segund', 'tercer', 'cuart', 'quint'];
+		const ordinalIdx = ordinals.findIndex(o => new RegExp(`\\b${o}`).test(t));
+		if (ordinalIdx >= 0 && ordinalIdx < candidates.length) {
+			return candidates[ordinalIdx];
+		}
+
+		const byRegion = candidates.filter(c =>
+			t.includes(normalizeText(c.regionName)),
+		);
+		if (byRegion.length === 1) return byRegion[0];
+
+		const exactName = candidates.filter(c => normalizeText(c.name) === t);
+		if (exactName.length === 1) return exactName[0];
+
+		// El nombre más largo contenido en la respuesta: "cartagena del chaira"
+		// contiene "cartagena" y "cartagena del chaira"; gana el segundo.
+		const contained = candidates
+			.filter(c => t.includes(normalizeText(c.name)))
+			.sort((x, y) => y.name.length - x.name.length);
+		if (
+			contained.length === 1 ||
+			(contained.length > 1 &&
+				normalizeText(contained[0].name) !== normalizeText(contained[1].name))
+		) {
+			return contained[0];
+		}
+
+		const partial = candidates.filter(c => normalizeText(c.name).includes(t));
+		return partial.length === 1 ? partial[0] : undefined;
 	};
 
 	/**
@@ -491,6 +568,7 @@ export class FlowsService {
 			currency,
 			'awaiting_confirmation',
 			'quoteFlowData',
+			session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO',
 		);
 		if (commonReply !== null) return commonReply;
 
@@ -549,27 +627,22 @@ export class FlowsService {
 					dataChanged = true;
 				}
 				if (correctionResult.city) {
-					const cityText = correctionResult.city;
-					const cityResult = await this.cityService.search(cityText);
-					const cityResults = cityResult?.cities ?? [];
-					if (cityResults.length === 1) {
-						const city = cityResults[0].dataValues;
+					const resolved = await this.resolveCity(
+						correctionResult.city,
+						session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO',
+					);
+					if (resolved.city) {
+						const city = resolved.city;
 						flow.collectedData = {
 							...flow.collectedData,
 							cityId: city.id,
 							cityName: `${city.name}, ${city.regionName}`,
 						};
 						dataChanged = true;
-					} else if (cityResults.length > 1) {
-						flow.cityCandidates = cityResults.slice(0, 5).map(c => {
-							const d = c.dataValues;
-							return { id: d.id, name: d.name, regionName: d.regionName };
-						});
+					} else if (resolved.candidates.length > 0) {
+						flow.cityCandidates = resolved.candidates;
 						flow.step = 'awaiting_city_selection';
-						const list = flow.cityCandidates
-							.map((c, i) => `${i + 1}. ${c.name}, ${c.regionName}`)
-							.join('\n');
-						return `Encontré varias opciones para "${cityText}":\n${list}\n¿Cuál es?`;
+						return this.cityQuestion(resolved.candidates);
 					}
 				}
 
@@ -1143,6 +1216,7 @@ export class FlowsService {
 			currency,
 			'awaiting_purchase_confirmation',
 			'purchaseFlowData',
+			isoCode,
 		);
 		if (commonReply !== null) return commonReply;
 
@@ -1196,28 +1270,22 @@ export class FlowsService {
 					dataChanged = true;
 				}
 				if (correctionResult.city) {
-					const cityResult = await this.cityService.search(
+					const resolved = await this.resolveCity(
 						correctionResult.city,
+						isoCode,
 					);
-					const cityResults = cityResult?.cities ?? [];
-					if (cityResults.length === 1) {
-						const city = cityResults[0].dataValues;
+					if (resolved.city) {
+						const city = resolved.city;
 						flow.collectedData = {
 							...flow.collectedData,
 							cityId: city.id,
 							cityName: `${city.name}, ${city.regionName}`,
 						};
 						dataChanged = true;
-					} else if (cityResults.length > 1) {
-						flow.cityCandidates = cityResults.slice(0, 5).map(c => {
-							const d = c.dataValues;
-							return { id: d.id, name: d.name, regionName: d.regionName };
-						});
+					} else if (resolved.candidates.length > 0) {
+						flow.cityCandidates = resolved.candidates;
 						flow.step = 'awaiting_city_selection';
-						const list = flow.cityCandidates
-							.map((c, i) => `${i + 1}. ${c.name}, ${c.regionName}`)
-							.join('\n');
-						return `Encontré varias opciones para "${correctionResult.city}":\n${list}\n¿Cuál es?`;
+						return this.cityQuestion(resolved.candidates);
 					}
 				}
 				if (dataChanged) {

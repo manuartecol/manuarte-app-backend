@@ -622,8 +622,6 @@ export interface OpenAIContext {
 		location?: string;
 		cityName?: string;
 	};
-	/** Candidatos de ciudad para selección */
-	cityCandidates?: Array<{ index: number; name: string; region: string }>;
 	/** Número de serie de cotización creada */
 	quoteSerialNumber?: string;
 	/** Aviso de productos sin stock suficiente para incluir en el mensaje antes de la pregunta de confirmación */
@@ -1902,16 +1900,6 @@ export class OpenAIService {
 					'\nEjemplo: "Ahora necesito su dirección de entrega y la ciudad, por favor."' +
 					'\nSé breve.',
 			);
-		} else if (ctx.intent === 'awaiting_city_selection') {
-			if (ctx.cityCandidates && ctx.cityCandidates.length > 0) {
-				const cityList = ctx.cityCandidates
-					.map(c => `${c.index}. ${c.name}, ${c.region}`)
-					.join('\n');
-				parts.push(
-					`\nEl cliente escribió una ciudad y encontramos varias coincidencias:\n${cityList}` +
-						'\nPídele que elija el número de la opción correcta. Sé breve.',
-				);
-			}
 		} else if (ctx.intent === 'existing_customer_confirmation') {
 			const d = ctx.quoteFlowData;
 			const cartSummary =
