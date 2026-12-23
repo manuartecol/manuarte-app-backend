@@ -477,6 +477,18 @@ export class WhatsAppAgentService {
 			return;
 		}
 
+		// El comando de prueba solo vale en un echo del personal. Escrito desde el
+		// lado del cliente (un tester que se equivoca de teléfono) no es una
+		// consulta: sin esto Gema lo busca en el catálogo, responde "no lo
+		// encontré" y queda en whatsapp_query_log como pregunta sin respuesta.
+		if (this.isResumeCommand(text)) {
+			console.log(
+				`[WhatsApp Agent] Resume command written by customer ${phoneNumber}; ignoring.`,
+			);
+			this.logInbound(line, phoneNumber, text ?? '', 'skipped:command', messageId);
+			return;
+		}
+
 		// Una persona está atendiendo esta conversación. El mensaje se registra
 		// como historial pero NO se encola: al expirar la pausa no debe
 		// procesarse retrospectivamente, solo un mensaje nuevo posterior
@@ -862,6 +874,24 @@ export class WhatsAppAgentService {
 			session.lastCountryInfo ??
 			(line ? await this.countryService.resolveForLine(line) : null);
 		const countryPrefix = this.countryPrefixOf(phoneNumber);
+		// Los interceptores (traspaso, compra, cotización, presentación) responden
+		// antes del NLU, que es donde se registra el mensaje entrante. Sin esto el
+		// panel no ve lo que el cliente escribió dentro de un flujo, y la ventana
+		// de 24 h se calcula con un mensaje más viejo que el real.
+		const logInterceptedInbound = (flowIntent: string): void => {
+			this.logService
+				.logMessage({
+					phoneNumber,
+					botPhoneNumberId,
+					direction: 'inbound',
+					text,
+					intent: flowIntent,
+					countryPrefix,
+				})
+				.catch(err =>
+					console.error('[WhatsApp Agent] Error saving inbound log:', err),
+				);
+		};
 		const now = Date.now();
 		const RESUMPTION_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutos
 		const hasActiveList = (session.lastProductList?.length ?? 0) > 0;
@@ -931,6 +961,7 @@ export class WhatsAppAgentService {
 			(session.pendingPurchaseFlow || session.pendingQuoteFlow) &&
 			isExplicitHumanRequest(normalizedText)
 		) {
+			logInterceptedInbound('human_handoff');
 			const handoffReply =
 				'Con gusto le comunico con una persona del equipo. Dejo aquí la conversación para que le atiendan. 🙌' +
 				this.offHoursHandoffNote(botPhoneNumberId);
@@ -972,6 +1003,7 @@ export class WhatsAppAgentService {
 				countryInfo,
 			);
 			if (purchaseReply !== null) {
+				logInterceptedInbound('purchase_flow');
 				// Cadena vacía: handlePurchaseFlowStep ya envió todo en un solo
 				// mensaje (ej. imagen del QR con caption) y no requiere texto adicional.
 				if (purchaseReply) {
@@ -1009,6 +1041,7 @@ export class WhatsAppAgentService {
 				countryInfo,
 			);
 			if (quoteReply !== null) {
+				logInterceptedInbound('quote_flow');
 				session.lastBotMessage = quoteReply;
 				await saveSession(botPhoneNumberId, phoneNumber, session);
 				const countryPrefix = this.countryPrefixOf(phoneNumber);
@@ -1046,6 +1079,7 @@ export class WhatsAppAgentService {
 					countryInfo,
 				);
 			if (presentationReply !== null) {
+				logInterceptedInbound('presentation_choice');
 				session.lastBotMessage = presentationReply;
 				const presentationUserTurn: ConversationTurn = {
 					role: 'user',
