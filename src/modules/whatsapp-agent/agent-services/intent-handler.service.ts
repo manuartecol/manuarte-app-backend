@@ -320,6 +320,13 @@ export class IntentHandlerService {
 	) {}
 
 	handle = async (intent: string, ctx: IntentContext): Promise<string> => {
+		// Pago abierto esperando comprobante: el flujo de compra le cede los mensajes
+		// de texto al NLU (ver FlowsService, paso awaiting_receipt).
+		if (ctx.session.pendingPurchaseFlow?.step === 'awaiting_receipt') {
+			const reply = await this.handleWhileAwaitingReceipt(ctx, intent);
+			if (reply !== null) return reply;
+		}
+
 		// Si el producto discutido vía RAG no está disponible y el cliente intenta comprarlo,
 		// redirigir al handler de afirmación para que informe que no hay stock + alternativas.
 		if (
@@ -2263,6 +2270,96 @@ export class IntentHandlerService {
 				})
 				.catch(() => 'Claro, ¿en qué más le puedo ayudar?');
 		}
+	};
+
+	/**
+	 * Mensaje de texto con un pago abierto (QR, link o Nequi ya enviados). Devuelve
+	 * null cuando el intent sigue su camino normal (pregunta, búsqueda, asesor…).
+	 * - Cambio de medio de pago (slot paymentMethod): se envía ese medio.
+	 * - Cambio al pedido: el pago abierto tiene el total viejo, así que se cierra
+	 *   y se arma de nuevo con el pedido actualizado.
+	 * - Confirmaciones sueltas ("ok", "ya le envío el comprobante"): se recuerda
+	 *   el comprobante, en vez de que affirmation retome un producto viejo.
+	 */
+	private handleWhileAwaitingReceipt = async (
+		ctx: IntentContext,
+		intent: string,
+	): Promise<string | null> => {
+		const { session, countryInfo } = ctx;
+		const flow = session.pendingPurchaseFlow!;
+		const isoCode =
+			session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO';
+		const currency =
+			session.lastCountryInfo?.currency ??
+			countryInfo?.currency ??
+			flow.currency ??
+			'COP';
+		const reminder = 'Cuando realice el pago, envíenos el comprobante. 📸';
+
+		if (intent === 'purchase_intent') {
+			const method = ctx.aiPaymentMethod;
+			if (method === 'card' || method === 'nequi') {
+				const reply = await this.flowsService.paymentMethodReply(
+					flow,
+					method,
+					isoCode,
+					currency,
+				);
+				if (reply) return reply;
+			}
+			return `Puede pagar con los datos que le compartí (Ref: ${flow.paymentRef}). ${reminder}`;
+		}
+
+		if (intent === 'edit_cart' || intent === 'multi_product_add') {
+			// En una compra desde cotización el carrito quedó vacío al cotizar: el
+			// pedido vive en flow.items. Se parte de ahí para no perder lo cotizado.
+			if (!session.cart?.length && flow.items?.length) {
+				session.cart = flow.items.map(i => ({ ...i }));
+			}
+			const before = this.cartSignature(session.cart);
+			const editReply =
+				intent === 'edit_cart'
+					? await this.handleIntentEditCart(ctx)
+					: await this.handleIntentMultiProductAdd(ctx);
+			// Sin cambio (quedó una pregunta, como elegir presentación): el pago sigue
+			// abierto hasta que responda.
+			if (this.cartSignature(session.cart) === before) return editReply;
+
+			const preferred =
+				flow.paymentMethod === 'BOLD' || flow.paymentMethod === 'PAYPHONE'
+					? 'card'
+					: flow.paymentMethod === 'NEQUI'
+						? 'nequi'
+						: undefined;
+			session.pendingPurchaseFlow = null;
+			// La cotización ya no corresponde al pedido.
+			session.lastQuoteId = undefined;
+			session.lastQuoteSerial = undefined;
+			return this.handleIntentPurchaseIntent({
+				...ctx,
+				aiProductList: undefined,
+				aiSearchQuery: undefined,
+				aiPaymentMethod: preferred,
+			});
+		}
+
+		if (
+			intent === 'affirmation' ||
+			intent === 'order_complete' ||
+			intent === 'unknown'
+		) {
+			return `Perfecto, quedo atenta. ${reminder}`;
+		}
+
+		if (intent === 'general_question' || intent === 'smalltalk') {
+			const answer =
+				intent === 'general_question'
+					? await this.handleIntentGeneralQuestion(ctx)
+					: await this.handleIntentSmalltalk(ctx);
+			return `${answer}\n\n${reminder}`;
+		}
+
+		return null;
 	};
 
 	/** Huella del carrito para saber si un turno lo modificó. */

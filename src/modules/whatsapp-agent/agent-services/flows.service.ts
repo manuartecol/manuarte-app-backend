@@ -894,7 +894,7 @@ export class FlowsService {
 			)
 		) {
 			session.pendingPurchaseFlow = null;
-			return 'Listo, cancelé el proceso de compra. ¿Necesitas algo más?';
+			return 'Listo, cancelé el proceso de compra. ¿Necesita algo más?';
 		}
 
 		// Si el cliente agradece en medio del flujo, reconocer y retomar el paso actual
@@ -1429,28 +1429,14 @@ export class FlowsService {
 		}
 
 		// ── Paso 6: esperando recibo ──
-		if (flow.step === 'awaiting_receipt') {
-			// Este interceptor responde antes del NLU, así que el medio se reconoce
-			// aquí por palabra clave sobre el texto normalizado (sin tildes).
-			const asked: 'card' | 'nequi' | null =
-				/bold|payphone|pay\s*phone|tarjeta|debito|credito|\blink\b/.test(
-					normalizedText,
-				)
-					? 'card'
-					: /nequi/.test(normalizedText)
-						? 'nequi'
-						: null;
-			if (asked) {
-				const reply = await this.paymentMethodReply(
-					flow,
-					asked,
-					isoCode,
-					currency,
-				);
-				if (reply) return reply;
-			}
-			return 'Para continuar necesitamos el comprobante de pago. Por favor envía una imagen o PDF del comprobante. 📸';
-		}
+		// El comprobante (imagen o PDF) lo maneja MediaHandlerService. Un mensaje de
+		// texto en este paso no se responde aquí: pasa al NLU con el pago abierto.
+		// Así una pregunta recibe su respuesta, un cambio de medio de pago llega
+		// por el slot paymentMethod y un cambio al pedido rehace el pago
+		// (IntentHandlerService.handleWhileAwaitingReceipt). Antes, todo lo que no
+		// fuera una palabra clave de medio de pago recibía "necesitamos el
+		// comprobante".
+		if (flow.step === 'awaiting_receipt') return null;
 
 		return null;
 	};
@@ -1460,7 +1446,7 @@ export class FlowsService {
 	 * de Bold (CO) o PayPhone (EC) para tarjeta, o los datos de Nequi (solo CO).
 	 * Devuelve null si ese medio no existe en el país de la línea.
 	 */
-	private paymentMethodReply = async (
+	paymentMethodReply = async (
 		flow: PendingPurchaseFlow,
 		method: 'card' | 'nequi',
 		isoCode: string,

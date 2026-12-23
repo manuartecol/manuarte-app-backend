@@ -1160,7 +1160,12 @@ export class WhatsAppAgentService {
 				activeProductsList,
 				session.awaitingMoreProducts,
 				session.selectedProduct,
-				session.cart,
+				// Compra desde cotización: el carrito quedó vacío al cotizar y el pedido
+				// vive en el flujo de pago. El NLU necesita verlo para entender "agrégame
+				// otra" o "quita la vainilla" mientras espera el comprobante.
+				session.cart?.length
+					? session.cart
+					: (session.pendingPurchaseFlow?.items ?? session.cart),
 				session.lastBotMessage,
 				session.conversationHistory,
 			);
