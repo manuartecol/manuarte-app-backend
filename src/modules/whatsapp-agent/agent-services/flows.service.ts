@@ -18,7 +18,13 @@ import { formatPrice, normalizeText } from '../utils';
 import { ProductSearchService } from './product-search.service';
 import { stripCallingCode, isFarewellOnly } from '../helpers/intent-detection';
 import { mapCartToQuoteItems } from '../helpers/cart-helpers';
-import { CartItem, CollectionFlow, UserSession } from '../types';
+import {
+	CartItem,
+	CollectionFlow,
+	PendingPurchaseFlow,
+	UserSession,
+} from '../types';
+import { WhatsAppLogService } from '../logging/log.service';
 
 type CityCandidate = { id: number; name: string; regionName: string };
 
@@ -37,6 +43,7 @@ export class FlowsService {
 		private paymentLinkService: PaymentLinkService,
 		private productSearchService: ProductSearchService,
 		private aiStateService: AiStateService,
+		private logService: WhatsAppLogService,
 	) {}
 
 	/**
@@ -163,6 +170,19 @@ export class FlowsService {
 		flow.paymentRef = paymentRef;
 		flow.paymentMethod = 'BANK_TRANSFER_RT';
 		flow.step = 'awaiting_receipt';
+
+		// Si al decidir pagar pidió tarjeta o Nequi, se le envía ese medio de una
+		// vez: mostrarle el QR y esperar a que lo pida otra vez sobra.
+		const preferred = flow.preferredPaymentMethod;
+		if (preferred === 'card' || preferred === 'nequi') {
+			const preferredReply = await this.paymentMethodReply(
+				flow,
+				preferred,
+				isoCode,
+				currency,
+			);
+			if (preferredReply) return preferredReply;
+		}
 
 		const totalStr =
 			flow.total != null
@@ -798,6 +818,25 @@ export class FlowsService {
 						);
 						await this.aiStateService.registerSelfSend(sentId);
 						pdfSent = true;
+						// Sin esta fila el panel no muestra el PDF que envió Gema, solo los
+						// que se envían desde el panel (human_document).
+						this.logService
+							.logMessage({
+								phoneNumber,
+								botPhoneNumberId,
+								direction: 'outbound',
+								text: `[Documento] ${filename}`,
+								intent: 'ai_document',
+								countryPrefix: null,
+								source: 'ai',
+								messageId: sentId ?? null,
+							})
+							.catch(err =>
+								console.error(
+									'[WhatsApp Agent] Error saving quote PDF log:',
+									err,
+								),
+							);
 					}
 				} catch (err) {
 					console.error(
@@ -1325,6 +1364,19 @@ export class FlowsService {
 			flow.paymentMethod = 'BANK_TRANSFER_RT';
 			flow.step = 'awaiting_receipt';
 
+			// Si al decidir pagar pidió tarjeta o Nequi, se le envía ese medio de una
+			// vez: mostrarle el QR y esperar a que lo pida otra vez sobra.
+			const preferred = flow.preferredPaymentMethod;
+			if (preferred === 'card' || preferred === 'nequi') {
+				const preferredReply = await this.paymentMethodReply(
+					flow,
+					preferred,
+					isoCode,
+					currency,
+				);
+				if (preferredReply) return preferredReply;
+			}
+
 			const totalStr = formatPrice(
 				String(flow.total),
 				flow.currency ?? currency,
@@ -1378,79 +1430,81 @@ export class FlowsService {
 
 		// ── Paso 6: esperando recibo ──
 		if (flow.step === 'awaiting_receipt') {
-			// CO: solicitud de Bold / tarjeta
-			if (
-				isoCode === 'CO' &&
-				/bold|tarjeta|pagar\s+con\s+tarjeta|débito|crédito/i.test(
+			// Este interceptor responde antes del NLU, así que el medio se reconoce
+			// aquí por palabra clave sobre el texto normalizado (sin tildes).
+			const asked: 'card' | 'nequi' | null =
+				/bold|payphone|pay\s*phone|tarjeta|debito|credito|\blink\b/.test(
 					normalizedText,
 				)
-			) {
-				try {
-					const link = await this.paymentLinkService.getBoldLink(
-						flow.total ?? 0,
-						flow.currency ?? currency,
-						flow.paymentRef ?? crypto.randomUUID(),
-					);
-					flow.paymentMethod = 'BOLD';
-					flow.paymentLink = link;
-					const boldTotal = flow.total
-						? formatPrice(String(flow.total), flow.currency ?? currency)
-						: '';
-					return (
-						`Aquí tiene su link de pago:\n\n🔗 ${link}\n\n` +
-						`Ref: ${flow.paymentRef}\n` +
-						(boldTotal ? `Total: ${boldTotal}\n\n` : '') +
-						`Cuando realice el pago, envíenos el comprobante. 📸`
-					);
-				} catch {
-					return 'Hubo un problema generando el link de pago. Inténtelo de nuevo o contáctenos.';
-				}
-			}
-			// CO: solicitud de Nequi
-			if (isoCode === 'CO' && /nequi/i.test(normalizedText)) {
-				const nequiInfo = this.paymentLinkService.getNequiInfo();
-				const nequiTotal = flow.total
-					? formatPrice(String(flow.total), flow.currency ?? currency)
-					: '';
-				flow.paymentMethod = 'NEQUI';
-				return (
-					`Para pagar por Nequi:\n\n${nequiInfo}\n\n` +
-					`Concepto/Ref: ${flow.paymentRef}\n` +
-					(nequiTotal ? `Total: ${nequiTotal}\n\n` : '') +
-					`Envíenos el comprobante cuando complete el pago. 📸`
+					? 'card'
+					: /nequi/.test(normalizedText)
+						? 'nequi'
+						: null;
+			if (asked) {
+				const reply = await this.paymentMethodReply(
+					flow,
+					asked,
+					isoCode,
+					currency,
 				);
-			}
-			// EC: solicitud de PayPhone / tarjeta
-			if (
-				isoCode === 'EC' &&
-				/payphone|pay\s*phone|tarjeta|pagar\s+con\s+tarjeta/i.test(
-					normalizedText,
-				)
-			) {
-				try {
-					const link = await this.paymentLinkService.getPayPhoneLink(
-						flow.total ?? 0,
-						flow.currency ?? currency,
-						flow.paymentRef ?? crypto.randomUUID(),
-					);
-					flow.paymentMethod = 'PAYPHONE';
-					flow.paymentLink = link;
-					const ppTotal = flow.total
-						? formatPrice(String(flow.total), flow.currency ?? currency)
-						: '';
-					return (
-						`Aquí tiene su link de pago:\n\n🔗 ${link}\n\n` +
-						`Ref: ${flow.paymentRef}\n` +
-						(ppTotal ? `Total: ${ppTotal}\n\n` : '') +
-						`Cuando realice el pago, envíenos el comprobante. 📸`
-					);
-				} catch {
-					return 'Hubo un problema generando el link de pago. Inténtelo de nuevo o contáctenos.';
-				}
+				if (reply) return reply;
 			}
 			return 'Para continuar necesitamos el comprobante de pago. Por favor envía una imagen o PDF del comprobante. 📸';
 		}
 
 		return null;
+	};
+
+	/**
+	 * Datos para pagar con el medio que pidió el cliente, en lugar del QR: link
+	 * de Bold (CO) o PayPhone (EC) para tarjeta, o los datos de Nequi (solo CO).
+	 * Devuelve null si ese medio no existe en el país de la línea.
+	 */
+	private paymentMethodReply = async (
+		flow: PendingPurchaseFlow,
+		method: 'card' | 'nequi',
+		isoCode: string,
+		currency: string,
+	): Promise<string | null> => {
+		const totalStr = flow.total
+			? formatPrice(String(flow.total), flow.currency ?? currency)
+			: '';
+
+		if (method === 'nequi') {
+			if (isoCode !== 'CO') return null;
+			flow.paymentMethod = 'NEQUI';
+			return (
+				`Para pagar por Nequi:\n\n${this.paymentLinkService.getNequiInfo()}\n\n` +
+				`Concepto/Ref: ${flow.paymentRef}\n` +
+				(totalStr ? `Total: ${totalStr}\n\n` : '') +
+				`Envíenos el comprobante cuando complete el pago. 📸`
+			);
+		}
+
+		try {
+			const ref = flow.paymentRef ?? crypto.randomUUID();
+			const link =
+				isoCode === 'CO'
+					? await this.paymentLinkService.getBoldLink(
+							flow.total ?? 0,
+							flow.currency ?? currency,
+							ref,
+						)
+					: await this.paymentLinkService.getPayPhoneLink(
+							flow.total ?? 0,
+							flow.currency ?? currency,
+							ref,
+						);
+			flow.paymentMethod = isoCode === 'CO' ? 'BOLD' : 'PAYPHONE';
+			flow.paymentLink = link;
+			return (
+				`Aquí tiene su link de pago:\n\n🔗 ${link}\n\n` +
+				`Ref: ${flow.paymentRef}\n` +
+				(totalStr ? `Total: ${totalStr}\n\n` : '') +
+				`Cuando realice el pago, envíenos el comprobante. 📸`
+			);
+		} catch {
+			return 'Hubo un problema generando el link de pago. Inténtelo de nuevo o contáctenos.';
+		}
 	};
 }

@@ -170,6 +170,9 @@ export interface PendingPurchaseFlow {
 	paymentLink?: string;
 	/** Método de pago utilizado (se guarda al confirmar el pago) */
 	paymentMethod?: string;
+	/** Medio que el cliente pidió al decidir pagar ("¿puedo pagar con tarjeta?").
+	 * Al llegar al pago se le envía ese medio en vez del QR. */
+	preferredPaymentMethod?: 'card' | 'nequi' | 'transfer';
 	/** stockId de la tienda obtenido directamente desde la cotización (para no depender de lastCountryInfo) */
 	quoteStockId?: string;
 	/** shopId de la tienda obtenido directamente desde la cotización */

@@ -287,6 +287,8 @@ export type IntentContext = {
 	/** Tema canónico de FAQ identificado por el NLU (ej. 'store_location'). El handler lo
 	 *  resuelve con un lookup determinístico por título en vez de fiarse del score semántico. */
 	aiFaqTopic?: string;
+	/** Medio de pago que nombró el cliente (purchase_intent del NLU). */
+	aiPaymentMethod?: 'card' | 'nequi' | 'transfer';
 	/** El cliente pregunta si existe una presentación de un tamaño ("¿no tienes de
 	 *  10 kg?"); no está pidiendo esa cantidad */
 	asksPresentation?: boolean;
@@ -381,16 +383,56 @@ export class IntentHandlerService {
 			return this.handleIntentComplaint(ctx);
 		} else if (intent === 'product_followup') {
 			return this.handleIntentProductFollowup(ctx);
-		} else if (intent === 'edit_cart') {
-			return this.handleIntentEditCart(ctx);
+		} else if (intent === 'edit_cart' || intent === 'multi_product_add') {
+			// "Agrégame otra vainilla y regálame la cotización": el NLU lo devuelve
+			// como edit_cart + secondary request_quote (o purchase_intent). Antes la
+			// secundaria se ignoraba y la cotización se perdía. Se sigue con ella en
+			// el mismo turno solo si el carrito sí cambió: si quedó una pregunta
+			// pendiente (elegir presentación), primero hay que responderla. El
+			// resumen de la cotización ya muestra el carrito actualizado.
+			const before = this.cartSignature(ctx.session.cart);
+			const editReply =
+				intent === 'edit_cart'
+					? await this.handleIntentEditCart(ctx)
+					: await this.handleIntentMultiProductAdd(ctx);
+			const cartChanged = this.cartSignature(ctx.session.cart) !== before;
+			const canContinue =
+				cartChanged &&
+				(ctx.session.cart?.length ?? 0) > 0 &&
+				!ctx.session.pendingQuoteFlow &&
+				!ctx.session.pendingPurchaseFlow &&
+				!ctx.session.pendingPresentationChoice;
+			const next = ctx.secondaryIntent;
+			if (canContinue && next?.intent === 'request_quote') {
+				return this.handleIntentRequestQuote({
+					...ctx,
+					aiProductList: undefined,
+					aiSearchQuery: undefined,
+				});
+			}
+			if (canContinue && next?.intent === 'purchase_intent') {
+				return this.handleIntentPurchaseIntent({
+					...ctx,
+					aiProductList: undefined,
+					aiSearchQuery: undefined,
+					aiPaymentMethod: next.paymentMethod,
+				});
+			}
+			return editReply;
 		} else if (intent === 'show_cart') {
 			return this.handleIntentShowCart(ctx);
 		} else if (intent === 'request_quote') {
 			return this.handleIntentRequestQuote(ctx);
-		} else if (intent === 'multi_product_add') {
-			return this.handleIntentMultiProductAdd(ctx);
 		} else if (intent === 'purchase_intent') {
 			return this.handleIntentPurchaseIntent(ctx);
+		} else if (intent === 'order_complete') {
+			// "Solo eso" después de "¿le agrego algo más?": el NLU lo distingue de una
+			// despedida. Con carrito, despedirse dejaba al cliente sin cotización ni
+			// pago. Sin carrito no hay pedido que cerrar: se trata como despedida.
+			if ((ctx.session.cart?.length ?? 0) > 0) {
+				return '¿Le genero la cotización o prefiere pagar de una vez?';
+			}
+			return this.handleIntentFarewell(ctx);
 		} else if (intent === 'farewell') {
 			return this.handleIntentFarewell(ctx);
 		} else if (intent === 'name_collected') {
@@ -2222,6 +2264,12 @@ export class IntentHandlerService {
 				.catch(() => 'Claro, ¿en qué más le puedo ayudar?');
 		}
 	};
+
+	/** Huella del carrito para saber si un turno lo modificó. */
+	private cartSignature = (cart: CartItem[] | undefined): string =>
+		JSON.stringify(
+			(cart ?? []).map(i => [i.productVariantId ?? i.productId, i.quantity]),
+		);
 
 	private handleIntentEditCart = async (
 		ctx: IntentContext,
@@ -4521,6 +4569,7 @@ export class IntentHandlerService {
 			// awaiting_receipt). presentQuotePurchasePayment carga los datos de la
 			// cotización (incluido personId) y muestra el pago SIN repetir el resumen.
 			session.pendingPurchaseFlow = {
+				preferredPaymentMethod: ctx.aiPaymentMethod,
 				step: 'awaiting_receipt',
 				purchaseFromQuote: true,
 				quoteId: session.lastQuoteId,
@@ -4578,6 +4627,7 @@ export class IntentHandlerService {
 				);
 
 				session.pendingPurchaseFlow = {
+					preferredPaymentMethod: ctx.aiPaymentMethod,
 					step: 'awaiting_out_of_stock_resolution',
 					purchaseFromQuote: false,
 					items: purchasableItems,
@@ -4594,6 +4644,7 @@ export class IntentHandlerService {
 				);
 				if (existingCustomer) {
 					session.pendingPurchaseFlow = {
+						preferredPaymentMethod: ctx.aiPaymentMethod,
 						step: 'awaiting_confirmation',
 						purchaseFromQuote: false,
 						items: purchasableItems,
@@ -4625,6 +4676,7 @@ export class IntentHandlerService {
 						);
 				} else {
 					session.pendingPurchaseFlow = {
+						preferredPaymentMethod: ctx.aiPaymentMethod,
 						step: 'awaiting_customer_data',
 						purchaseFromQuote: false,
 						items: purchasableItems,

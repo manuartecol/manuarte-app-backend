@@ -200,7 +200,8 @@ INTENCIONES VÁLIDAS:
 - show_cart: el cliente pide ver/confirmar su pedido.
 - edit_cart: el cliente modifica su pedido actual. INCLUYE "changes" con los cambios específicos.
 - request_quote: el cliente pide COTIZACIÓN con esa palabra o equivalente ("cotízame", "me pasa una cotización"). "Factúrame X", "véndeme X" o "despáchame X" NO son cotización: son pedidos de agregar X (multi_product_add, edit_cart "new" o search_product con quantity).
-- purchase_intent: el cliente quiere comprar AHORA (decisión tomada, acción inmediata).
+- purchase_intent: el cliente quiere comprar AHORA (decisión tomada, acción inmediata). Incluye preguntar o pedir un MEDIO DE PAGO con el que pagaría su pedido ("¿puedo pagar con tarjeta?", "mándame el link de pago", "le pago por Nequi"): en ese caso agrega "paymentMethod".
+- order_complete: el bot acaba de preguntar si desea agregar algo más, hay [carrito actual], y el cliente responde que eso es todo ("solo eso", "nada más", "eso es todo", "así está bien", "no, gracias, eso era"). Cierra el PEDIDO, no la conversación: NO es farewell. Si en vez de cerrar pide la cotización o pagar, usa request_quote o purchase_intent.
 - multi_product_add: el cliente pide 2+ productos con cantidades en un mensaje.
 - objection: SOLO objeción de PRECIO/valor sobre un producto ("está caro", "muy costoso", "no tengo para tanto") o que lo pensará. NO es objection una queja del servicio ni pedir un humano.
 - general_question: pregunta sobre envíos, pagos, tiempos, políticas, o propiedades/usos/cómo se usa un producto (información). NO incluye pedir VER o LISTAR productos disponibles — eso es search_product.
@@ -208,7 +209,7 @@ INTENCIONES VÁLIDAS:
 - human_handoff: el cliente pide EXPLÍCITAMENTE hablar con una persona/humano/asesor real/agente. SOLO cuando lo pide de forma explícita. Es la intención DOMINANTE aunque el mensaje mezcle otras cosas.
 - complaint: el cliente expresa INSATISFACCIÓN/frustración con el servicio o la atención ("qué mal servicio", "pésima atención", "esto no sirve", "qué falta de servicio"), o dice que tiene un RECLAMO/queja, PERO sin pedir explícitamente un humano. (Si además pide un humano explícitamente, usa human_handoff.)
 - greeting: saludo puro.
-- farewell: cierre puro.
+- farewell: cierre puro de la conversación (sin un pedido abierto que el cliente esté dando por terminado; ese caso es order_complete).
 - unknown: no se puede clasificar.
 
 RAZONAMIENTO PARA edit_cart:
@@ -322,7 +323,8 @@ RESOLUCIÓN DE REFERENCIAS (usa historial y carrito):
 CUÁNDO USAR secondary:
 - Solo cuando el mensaje tiene DOS acciones claramente distintas.
 - Ejemplos: "dame 3 de esa y cuánto vale el aceite" → select_product + search_product.
-- secondary NUNCA puede ser farewell, greeting ni unknown.
+- Modificar el pedido y en el mismo mensaje pedir la cotización o pagar: primary = edit_cart / multi_product_add / select_product (el cambio), secondary = request_quote o purchase_intent (con "paymentMethod" si nombra el medio). Ej: "agrégame otra vainilla y regálame la cotización" → edit_cart + request_quote; "dame 2 de la líquida, ¿puedo pagar con tarjeta?" → edit_cart + purchase_intent con paymentMethod "card".
+- secondary NUNCA puede ser farewell, greeting, order_complete ni unknown.
 
 GUÍAS RÁPIDAS (el modelo razonará, estos son solo ejemplos):
 - "¿tienes más X?" donde X es un producto o categoría concreta (ej: "¿tienes más aceites?") → search_product
@@ -370,6 +372,7 @@ CAMPOS (incluir SOLO cuando apliquen):
 - "needsClarification": true cuando falta información crítica.
 - "recommendFromList": true (solo con general_question) cuando el cliente pide que le recomiendes/sugieras cuál elegir entre los productos ya mostrados.
 - "asksPresentation": true (solo con search_product) cuando el cliente PREGUNTA si existe una presentación de un tamaño concreto, es decir, el tamaño del empaque ("¿no tienes de 10 kg?", "¿la tienes en 500 ml?", "te pregunto si tienes la que viene en 10 kilos", "¿hay caja de 10 kilos?"). El tamaño va igual en variantHint. NO cuando pregunta por una CANTIDAD del producto ("¿tienen 10 kilos de cera?" es cantidad) ni cuando ordena ("dame la de 1 kg").
+- "paymentMethod" (solo con purchase_intent): "card" si nombra tarjeta, débito, crédito, Bold, PayPhone o pide el LINK de pago (el link de pago siempre es para pagar con tarjeta); "nequi" si nombra Nequi; "transfer" si nombra transferencia o QR. Omítelo si no nombra un medio.
 - "faqTopic": "store_location" (solo con general_question) cuando el cliente pregunta por la ubicación/dirección física de la tienda. Robusto a verbos de pedido y typos.
 
 PESO O VOLUMEN SIEMPRE EN variantHint (para search_product/select_product):
@@ -394,6 +397,10 @@ EJEMPLOS:
 "Regálame por favor la direccion de la tie3nda" → {"primary":{"intent":"general_question","faqTopic":"store_location"},"secondary":null}
 "necesito la dirección" → {"primary":{"intent":"general_question","faqTopic":"store_location"},"secondary":null}
 "¿puedo cambiar mi dirección de entrega?" → {"primary":{"intent":"general_question"},"secondary":null}
+"solo eso" (el bot acaba de preguntar "¿Le agrego algo más?" y hay carrito) → {"primary":{"intent":"order_complete"},"secondary":null}
+"¿puedo pagar con tarjeta?" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
+"me pasas el link de pago" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
+"agrégame otra fragancia de vainilla y regálame la cotización" → {"primary":{"intent":"edit_cart","changes":[{"action":"increase","cartIndex":2,"product":"Fragancia Vainilla 20 ml","quantity":1}]},"secondary":{"intent":"request_quote"}}
 
 EJEMPLOS CON REASONING (edit_cart) - ESTOS SON OBLIGATORIOS:
 
@@ -471,6 +478,7 @@ const NLU_INTENT_SCHEMA = {
 				'edit_cart',
 				'request_quote',
 				'purchase_intent',
+				'order_complete',
 				'multi_product_add',
 				'greeting',
 				'farewell',
@@ -527,6 +535,7 @@ const NLU_INTENT_SCHEMA = {
 		recommendFromList: { type: 'boolean' },
 		asksPresentation: { type: 'boolean' },
 		faqTopic: { type: 'string', enum: ['store_location'] },
+		paymentMethod: { type: 'string', enum: ['card', 'nequi', 'transfer'] },
 	},
 	required: ['intent', 'reasoning', 'changes'],
 	additionalProperties: false,
@@ -679,6 +688,7 @@ export type AIDetectedIntent =
 	| 'edit_cart'
 	| 'request_quote'
 	| 'purchase_intent'
+	| 'order_complete'
 	| 'multi_product_add'
 	| 'greeting'
 	| 'objection'
@@ -729,6 +739,8 @@ export interface NLUIntent {
 	/** Tema canónico de FAQ cuando la pregunta mapea a uno bien conocido. 'store_location'
 	 * = ubicación/dirección física de la tienda. El handler lo resuelve por título. */
 	faqTopic?: 'store_location';
+	/** Medio de pago que nombró el cliente (solo purchase_intent). */
+	paymentMethod?: 'card' | 'nequi' | 'transfer';
 }
 
 export interface NLUResult {
@@ -979,6 +991,7 @@ export class OpenAIService {
 			'edit_cart',
 			'request_quote',
 			'purchase_intent',
+			'order_complete',
 			'multi_product_add',
 			'greeting',
 			'objection',
@@ -1082,6 +1095,12 @@ export class OpenAIService {
 			recommendFromList: raw.recommendFromList === true ? true : undefined,
 			asksPresentation: raw.asksPresentation === true ? true : undefined,
 			faqTopic: raw.faqTopic === 'store_location' ? 'store_location' : undefined,
+			paymentMethod:
+				raw.paymentMethod === 'card' ||
+				raw.paymentMethod === 'nequi' ||
+				raw.paymentMethod === 'transfer'
+					? raw.paymentMethod
+					: undefined,
 		};
 	};
 

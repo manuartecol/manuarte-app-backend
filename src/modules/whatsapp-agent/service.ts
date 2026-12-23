@@ -186,6 +186,7 @@ export class WhatsAppAgentService {
 		this.paymentLinkService,
 		this.productSearchService,
 		this.aiStateService,
+		this.logService,
 	);
 	private mediaHandlerService!: MediaHandlerService;
 	private intentHandlerService!: IntentHandlerService;
@@ -1135,6 +1136,7 @@ export class WhatsAppAgentService {
 		let aiNeedsClarification: boolean | undefined;
 		let aiRecommendFromList: boolean | undefined;
 		let aiFaqTopic: string | undefined;
+		let aiPaymentMethod: 'card' | 'nequi' | 'transfer' | undefined;
 		let aiSecondaryIntent: NLUIntent | undefined;
 		let asksPresentation = false;
 
@@ -1173,6 +1175,7 @@ export class WhatsAppAgentService {
 			aiNeedsClarification = primaryIntent.needsClarification;
 			aiRecommendFromList = primaryIntent.recommendFromList;
 			aiFaqTopic = primaryIntent.faqTopic;
+			aiPaymentMethod = primaryIntent.paymentMethod;
 			// NUEVO: Razonamiento y cambios basados en modelo (más flexible que slots)
 			aiReasoning = primaryIntent.reasoning;
 			aiChanges = primaryIntent.changes;
@@ -1395,6 +1398,7 @@ export class WhatsAppAgentService {
 			aiNeedsClarification,
 			aiRecommendFromList,
 			aiFaqTopic,
+			aiPaymentMethod,
 			asksPresentation,
 			secondaryIntent: aiSecondaryIntent,
 			isFirstEverInteraction: session.isFirstEverInteraction,
