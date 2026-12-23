@@ -1110,9 +1110,23 @@ export class ProductSearchService {
 					? 50
 					: 0;
 
-				const startsWithMatch = searchTerms.some(t =>
-					nameLower.startsWith(stemTerm(t)),
-				)
+				// Lo que sigue a una "/" a veces es otro nombre del mismo producto
+				// ("Aceite de Vaselina / Aceite Mineral / Parafina Liquida") y a veces un
+				// atributo ("Balanza Gramera / Colores Surtidos", "Cera de Abejas 100%
+				// Pura / Natural"). Por eso cada parte suma solo el bono menor de inicio
+				// de nombre, no el de tipo de producto: basta para que el filtro de
+				// dominancia no descarte el alias ("parafina" muestra la Parafina Liquida)
+				// sin que un atributo pase por delante del producto que sí es del tipo.
+				// Se divide el nombre original: normalizeText borra la "/".
+				const nameAliases = String(p.name)
+					.split('/')
+					.map(a => normalizeText(a))
+					.filter(Boolean);
+
+				const startsWithMatch = searchTerms.some(t => {
+					const stem = stemTerm(t);
+					return nameAliases.some(a => a.startsWith(stem));
+				})
 					? 10
 					: 0;
 				const totalStock = availableVariants.reduce(
