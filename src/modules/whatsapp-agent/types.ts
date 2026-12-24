@@ -265,6 +265,9 @@ export interface UserSession {
 	selectedVariantName?: string;
 	lastActivityAt?: number;
 	lastBotMessage?: string;
+	/** Cómo Gema ya trató al cliente ("Sr. Carlos"), tomado de sus propias
+	 * respuestas. Se usa cuando el modelo no está disponible para redactar. */
+	customerHonorific?: string;
 	cart?: CartItem[];
 	pendingQuoteFlow?: PendingQuoteFlow | null;
 	pendingPurchaseFlow?: PendingPurchaseFlow | null;

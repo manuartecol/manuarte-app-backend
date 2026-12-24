@@ -18,7 +18,8 @@ const SELF_SEND_TTL_SECONDS = 60 * 60;
  * donde todavía no ha escrito nadie del equipo. Sin esta distinción el registro
  * afirmaría que hubo un mensaje humano que nunca existió.
  */
-export type PauseReason = 'human_reply' | 'customer_request';
+/** `ai_unavailable`: el modelo falló y la conversación pasó al equipo. */
+export type PauseReason = 'human_reply' | 'customer_request' | 'ai_unavailable';
 
 export interface PauseRecord {
 	/** Momento en que empezó esta pausa. */

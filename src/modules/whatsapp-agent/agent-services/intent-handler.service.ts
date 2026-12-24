@@ -20,6 +20,8 @@ import {
 	SYNONYM_REPLACEMENTS,
 	PRODUCT_FAMILY_WORDS,
 	normalizeRagQuery,
+	throwAiUnavailable,
+	truncateText,
 } from '../utils';
 import { MAX_PRODUCT_RESULTS } from '../constants';
 import { RagDocService, RagSearchResult } from '../../rag-docs/service';
@@ -467,7 +469,7 @@ export class IntentHandlerService {
 					conversationHistory: ctx.session.conversationHistory,
 					afterPurchase,
 				})
-				.catch(() => 'Hola, soy Gema 👋 ¿En qué le puedo ayudar?');
+				.catch(throwAiUnavailable);
 		}
 	};
 
@@ -1400,7 +1402,7 @@ export class IntentHandlerService {
 					: undefined,
 				currency,
 			})
-			.catch(() => 'Sin problema, aquí estaré cuando lo necesites. 🙌');
+			.catch(throwAiUnavailable);
 	};
 
 	private handleIntentAffirmation = async (
@@ -1521,7 +1523,7 @@ export class IntentHandlerService {
 					lastBotMessage: session.lastBotMessage,
 					currency,
 				})
-				.catch(() => 'Claro, ¿en qué le puedo ayudar?');
+				.catch(throwAiUnavailable);
 		} else {
 			return this.openai
 				.generateReply({
@@ -1534,7 +1536,7 @@ export class IntentHandlerService {
 					outOfStockProductName: session.outOfStockRagProductName,
 					currency,
 				})
-				.catch(() => 'Claro, ¿en qué le puedo ayudar?');
+				.catch(throwAiUnavailable);
 		}
 	};
 
@@ -1582,7 +1584,7 @@ export class IntentHandlerService {
 				lastBotMessage: session.lastBotMessage,
 				conversationHistory: session.conversationHistory,
 			})
-			.catch(() => 'Soy Gema, asesora de Manuarte 💛 ¿En qué le puedo ayudar?');
+			.catch(throwAiUnavailable);
 	};
 
 	/**
@@ -1785,7 +1787,7 @@ export class IntentHandlerService {
 			? [
 					session.lastRagDocTitle,
 					session.lastSearchQuery,
-					session.lastBotMessage?.slice(0, 150),
+					(session.lastBotMessage ? truncateText(session.lastBotMessage, 150) : undefined),
 				].filter((s): s is string => Boolean(s))
 			: [];
 		const normalizedText = normalizeRagQuery(text);
@@ -2258,7 +2260,7 @@ export class IntentHandlerService {
 					requestedQuantity: requestedQtyFollowup,
 					currency,
 				})
-				.catch(() => 'Claro, ¿en qué más le puedo ayudar?');
+				.catch(throwAiUnavailable);
 		} else {
 			return this.openai
 				.generateReply({
@@ -2268,7 +2270,7 @@ export class IntentHandlerService {
 					quantity: aiQuantity,
 					currency,
 				})
-				.catch(() => 'Claro, ¿en qué más le puedo ayudar?');
+				.catch(throwAiUnavailable);
 		}
 	};
 
@@ -2356,7 +2358,9 @@ export class IntentHandlerService {
 				intent === 'general_question'
 					? await this.handleIntentGeneralQuestion(ctx)
 					: await this.handleIntentSmalltalk(ctx);
-			return `${answer}\n\n${reminder}`;
+			// El modelo ve el último mensaje (los datos de pago) y a veces ya cierra
+			// recordando el comprobante: agregarlo otra vez lo duplica.
+			return /comprobante/i.test(answer) ? answer : `${answer}\n\n${reminder}`;
 		}
 
 		return null;
@@ -3648,7 +3652,7 @@ export class IntentHandlerService {
 			(choice.reason ??
 				`Lo que pidió ("${choice.hint}") coincide con varias opciones y no dijo cuál.`) +
 			(notes.length > 0
-				? ' Primero confirma en una frase lo AGREGADO y luego muestra las opciones.'
+				? ` Primero confirma lo AGREGADO en una frase corta y natural, en primera persona (ej. "Le sumé la fragancia de avena de 20 ml."; PROHIBIDO la voz pasiva como "Se ha agregado"). Luego introduce las opciones nombrando el producto por el que preguntas (ej. "De ${choice.hint} tenemos dos:"), para que se entienda que la pregunta es por otro producto.`
 				: '');
 
 		const fallback = () => {

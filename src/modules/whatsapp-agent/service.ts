@@ -7,7 +7,13 @@ import { OpenAIService, NLUIntent } from './openai.service';
 import { PaymentLinkService } from './payment-link.service';
 import { ProductSearchService } from './agent-services/product-search.service';
 import { FlowsService } from './agent-services/flows.service';
-import { isWithinOfficeHours, normalizeText } from './utils';
+import {
+	AiUnavailableError,
+	isWithinOfficeHours,
+	nextOpeningPhrase,
+	normalizeText,
+	truncateText,
+} from './utils';
 import { QuoteService } from '../quote/service';
 import { QuoteModel } from '../quote/model';
 
@@ -108,6 +114,89 @@ export class WhatsAppAgentService {
 	 * IA promete "enseguida le atienden" un domingo por la noche y el cliente se
 	 * queda en silencio hasta que alguien abra.
 	 */
+	/**
+	 * Mensaje cuando el modelo falla: en horario, que lo atienden en un momento;
+	 * fuera de horario, cuándo abre la tienda ("mañana desde las 8 a. m."). Con
+	 * el trato que Gema ya le dio ("Sr. Carlos, …") si lo hay.
+	 */
+	private aiUnavailableReply = (
+		botPhoneNumberId: string,
+		session: UserSession,
+	): string => {
+		const isoCode = getLineByPhoneNumberId(botPhoneNumberId)?.isoCode;
+		let body: string;
+		if (isWithinOfficeHours(isoCode)) {
+			body = 'en un momento le atendemos.';
+		} else {
+			const when = nextOpeningPhrase(isoCode);
+			body = when
+				? `le atendemos ${when}.`
+				: 'le atendemos apenas abramos.';
+		}
+		return session.customerHonorific
+			? `${session.customerHonorific}, ${body}`
+			: body.charAt(0).toUpperCase() + body.slice(1);
+	};
+
+	/**
+	 * El modelo no respondió en este turno: la conversación pasa al equipo. Se
+	 * avisa al cliente sin hablar de fallas, se pausa la IA (igual que un
+	 * traspaso, para que no siga respondiendo a ciegas) y queda el error en
+	 * whatsapp_error_log. Carrito y datos del cliente quedan en la sesión.
+	 */
+	private handleAiUnavailable = async (
+		phoneNumber: string,
+		botPhoneNumberId: string,
+		session: UserSession,
+		text: string,
+		err: AiUnavailableError,
+	): Promise<void> => {
+		console.error(
+			`[WhatsApp Agent] AI unavailable (${err.stage}) for ${phoneNumber} on line ${botPhoneNumberId}; handing over to the team.`,
+			err.cause,
+		);
+		this.logService
+			.logError({
+				context: `aiUnavailable:${err.stage}`,
+				error: err.cause ?? err,
+				phoneNumber,
+				botPhoneNumberId,
+				rawText: text,
+			})
+			.catch(() => {});
+		this.logService
+			.logMessage({
+				phoneNumber,
+				botPhoneNumberId,
+				direction: 'inbound',
+				text,
+				intent: 'ai_unavailable',
+				countryPrefix: this.countryPrefixOf(phoneNumber),
+			})
+			.catch(() => {});
+
+		const reply = this.aiUnavailableReply(botPhoneNumberId, session);
+		session.lastBotMessage = reply;
+		await saveSession(botPhoneNumberId, phoneNumber, session);
+		await this.sendReply(phoneNumber, botPhoneNumberId, reply);
+		// Después de enviar: sendReply no envía nada en una conversación pausada.
+		await this.aiStateService.pause(
+			botPhoneNumberId,
+			phoneNumber,
+			'ai_unavailable',
+		);
+		this.logService
+			.logMessage({
+				phoneNumber,
+				botPhoneNumberId,
+				direction: 'outbound',
+				text: reply,
+				intent: 'ai_unavailable',
+				countryPrefix: this.countryPrefixOf(phoneNumber),
+			})
+			.catch(() => {});
+	};
+
 	private offHoursHandoffNote = (botPhoneNumberId: string): string =>
 		isWithinOfficeHours(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
 			? ''
@@ -1084,7 +1173,7 @@ export class WhatsAppAgentService {
 				session.lastBotMessage = presentationReply;
 				const presentationUserTurn: ConversationTurn = {
 					role: 'user',
-					text: text.slice(0, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
+					text: truncateText(text, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
 					ts: now,
 				};
 				const presentationBotTurn: ConversationTurn = {
@@ -1304,17 +1393,18 @@ export class WhatsAppAgentService {
 					(aiChanges ? `, changes: ${JSON.stringify(aiChanges)}` : ''),
 			);
 		} catch (err) {
-			// Red de seguridad mínima si falla la IA (no se reintroduce el motor de reglas).
+			// Sin NLU no se adivina la intención: responder a ciegas (antes, un
+			// saludo genérico) ignora lo que dijo el cliente y el punto del flujo.
+			// El SDK de OpenAI ya reintentó los errores pasajeros.
 			console.warn('[WhatsApp Agent] AI intent detection failed:', err);
-			const loneInteger = normalizedText.match(/^\d+$/);
-			if (hasActiveList && loneInteger) {
-				intent = 'select_product';
-				aiSelectionIndexes = [parseInt(loneInteger[0], 10)];
-			} else if (session.selectedProduct) {
-				intent = 'product_followup';
-			} else {
-				intent = 'greeting';
-			}
+			await this.handleAiUnavailable(
+				phoneNumber,
+				botPhoneNumberId,
+				session,
+				text,
+				new AiUnavailableError('nlu', err),
+			);
+			return;
 		}
 
 		// Resumption: si el cliente vuelve tras una pausa larga y no trae una solicitud
@@ -1425,7 +1515,20 @@ export class WhatsAppAgentService {
 			session.askedNameAndCity = true;
 		}
 
-		const handlerReply = await this.intentHandlerService.handle(intent, ctx);
+		let handlerReply: string;
+		try {
+			handlerReply = await this.intentHandlerService.handle(intent, ctx);
+		} catch (err) {
+			if (!(err instanceof AiUnavailableError)) throw err;
+			await this.handleAiUnavailable(
+				phoneNumber,
+				botPhoneNumberId,
+				session,
+				text,
+				err,
+			);
+			return;
+		}
 		// Misma honestidad que en la salida desde un flujo: si la tienda está
 		// cerrada, no prometemos atención inmediata.
 		const replyText =
@@ -1458,14 +1561,21 @@ export class WhatsAppAgentService {
 			: replyText;
 		const userTurn: ConversationTurn = {
 			role: 'user',
-			text: text.slice(0, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
+			text: truncateText(text, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
 			ts: now,
 		};
 		const botTurn: ConversationTurn = {
 			role: 'bot',
-			text: botTurnText.slice(0, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
+			text: truncateText(botTurnText, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
 			ts: Date.now(),
 		};
+		// Cómo trató Gema al cliente ("Sr. Carlos"). Lo decide el modelo según el
+		// nombre; se guarda para cuando el modelo no esté disponible (ver
+		// aiUnavailableReply). Se lee de la respuesta de Gema, no del cliente.
+		const honorific = botTurnText.match(
+			/\b(Sra?)\.\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+)/,
+		);
+		if (honorific) session.customerHonorific = `${honorific[1]}. ${honorific[2]}`;
 		session.conversationHistory = [
 			...(session.conversationHistory ?? []),
 			userTurn,

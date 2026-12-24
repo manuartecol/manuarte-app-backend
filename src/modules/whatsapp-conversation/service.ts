@@ -82,7 +82,7 @@ const conversationsSql = (hasInternal: boolean) => `
 			), false) AS ai_replied,
 			COALESCE(BOOL_OR(
 				(source = 'human' AND COALESCE(intent, '') NOT IN ${NOT_A_HUMAN_REPLY})
-				OR intent IN ('human_handoff', 'skipped:paused')
+				OR intent IN ('human_handoff', 'ai_unavailable', 'skipped:paused')
 			), false) AS handed_off,
 			COALESCE(BOOL_AND(
 				direction <> 'inbound'

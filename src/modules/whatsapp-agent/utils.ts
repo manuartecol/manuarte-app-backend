@@ -1,4 +1,4 @@
-import { formatInTimeZone, toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone, fromZonedTime, toZonedTime } from 'date-fns-tz';
 import {
 	CO_HOLIDAYS,
 	CO_HOLIDAYS_COVERED_UNTIL,
@@ -244,4 +244,99 @@ export function isWithinOfficeHours(
 	const range =
 		day >= 1 && day <= 5 ? hours.weekdays : day === 6 ? hours.saturday : null;
 	return !!range && minutes >= range.open && minutes < range.close;
+}
+
+/**
+ * Corta un texto a `max` unidades sin partir un emoji. `slice` cuenta unidades
+ * UTF-16 y un emoji como 📸 ocupa dos: cortarlo deja medio par suelto, que hace
+ * que OpenAI rechace la petición entera ("400 invalid_json").
+ */
+export const truncateText = (text: string, max: number): string => {
+	if (text.length <= max) return text;
+	const cut = text.slice(0, max);
+	const last = cut.charCodeAt(cut.length - 1);
+	return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+};
+
+/**
+ * El modelo de IA no respondió (el SDK ya reintentó los errores pasajeros).
+ * Quien atiende el turno pasa la conversación al equipo en vez de responder
+ * con un texto genérico que ignora lo que dijo el cliente.
+ */
+export class AiUnavailableError extends Error {
+	constructor(
+		public stage: 'nlu' | 'reply',
+		public cause?: unknown,
+	) {
+		super(`AI unavailable at ${stage}`);
+		this.name = 'AiUnavailableError';
+	}
+}
+
+/** Para `.catch()` de una redacción sin respaldo con contexto. */
+export const throwAiUnavailable = (err: unknown): never => {
+	throw new AiUnavailableError('reply', err);
+};
+
+const WEEKDAY_NAMES = [
+	'domingo',
+	'lunes',
+	'martes',
+	'miércoles',
+	'jueves',
+	'viernes',
+	'sábado',
+];
+
+/** 480 → "8 a. m."; 510 → "8:30 a. m."; 840 → "2 p. m.". */
+const formatOpeningTime = (minutes: number): string => {
+	const h24 = Math.floor(minutes / 60);
+	const m = minutes % 60;
+	const suffix = h24 < 12 ? 'a. m.' : h24 === 12 && m === 0 ? 'm.' : 'p. m.';
+	const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+	return `${h12}${m ? `:${String(m).padStart(2, '0')}` : ''} ${suffix}`;
+};
+
+/**
+ * Cuándo vuelve a abrir la tienda de la línea, en palabras: "hoy desde las
+ * 8 a. m.", "mañana desde las 9 a. m." o "el lunes desde las 8 a. m.". Usa el
+ * mismo horario y festivos que `isWithinOfficeHours()`. Devuelve null si la
+ * próxima apertura queda a más de 4 días (no pasa con el horario actual, pero
+ * así un error en la tabla nunca le promete al cliente una fecha absurda).
+ */
+export function nextOpeningPhrase(
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): string | null {
+	const hours = OFFICE_HOURS[isoCode] ?? OFFICE_HOURS.CO;
+	const todayYmd = formatInTimeZone(date, hours.timeZone, 'yyyy-MM-dd');
+	// Mediodía local de hoy: sumar días desde ahí nunca cae en la fecha vecina.
+	const todayNoon = fromZonedTime(`${todayYmd}T12:00:00`, hours.timeZone);
+
+	for (let offset = 0; offset <= 4; offset++) {
+		const dayNoon = new Date(todayNoon.getTime() + offset * 86_400_000);
+		const ymd = formatInTimeZone(dayNoon, hours.timeZone, 'yyyy-MM-dd');
+		if (hours.usesColombianHolidays && isColombianHoliday(dayNoon)) continue;
+		const weekday = toZonedTime(dayNoon, hours.timeZone).getDay();
+		const range =
+			weekday >= 1 && weekday <= 5
+				? hours.weekdays
+				: weekday === 6
+					? hours.saturday
+					: null;
+		if (!range) continue;
+		const hh = String(Math.floor(range.open / 60)).padStart(2, '0');
+		const mm = String(range.open % 60).padStart(2, '0');
+		const opening = fromZonedTime(`${ymd}T${hh}:${mm}:00`, hours.timeZone);
+		if (opening.getTime() <= date.getTime()) continue;
+
+		const when =
+			offset === 0
+				? 'hoy'
+				: offset === 1
+					? 'mañana'
+					: `el ${WEEKDAY_NAMES[weekday]}`;
+		return `${when} desde las ${formatOpeningTime(range.open)}`;
+	}
+	return null;
 }

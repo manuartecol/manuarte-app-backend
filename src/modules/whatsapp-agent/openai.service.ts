@@ -1,6 +1,6 @@
 ﻿import OpenAI from 'openai';
 import { ENV } from '../../config/env';
-import { formatPrice, getTimeGreeting } from './utils';
+import { formatPrice, getTimeGreeting, truncateText } from './utils';
 import type { CartChange, ConversationTurn } from './types';
 import {
 	CONVERSATION_HISTORY_MAX_TURNS,
@@ -372,7 +372,7 @@ CAMPOS (incluir SOLO cuando apliquen):
 - "needsClarification": true cuando falta información crítica.
 - "recommendFromList": true (solo con general_question) cuando el cliente pide que le recomiendes/sugieras cuál elegir entre los productos ya mostrados.
 - "asksPresentation": true (solo con search_product) cuando el cliente PREGUNTA si existe una presentación de un tamaño concreto, es decir, el tamaño del empaque ("¿no tienes de 10 kg?", "¿la tienes en 500 ml?", "te pregunto si tienes la que viene en 10 kilos", "¿hay caja de 10 kilos?"). El tamaño va igual en variantHint. NO cuando pregunta por una CANTIDAD del producto ("¿tienen 10 kilos de cera?" es cantidad) ni cuando ordena ("dame la de 1 kg").
-- "paymentMethod" (solo con purchase_intent): "card" si nombra tarjeta, débito, crédito, Bold, PayPhone o pide el LINK de pago (el link de pago siempre es para pagar con tarjeta); "nequi" si nombra Nequi; "transfer" solo si nombra transferencia, QR o cuenta bancaria. Omítelo si no nombra un medio. Pedir "el link" o "mándame el link" es "card".
+- "paymentMethod" (solo con purchase_intent): "card" si nombra tarjeta, débito, crédito, Bold, PayPhone o pide el LINK de pago (el link de pago siempre es para pagar con tarjeta); "nequi" si nombra Nequi; "transfer" solo si nombra transferencia, QR o cuenta bancaria; "none" si NO nombra ningún medio ("voy a pagar", "quiero pagar", "procedamos con el pago"). Nunca supongas tarjeta: sin medio nombrado es "none". Pedir "el link" o "mándame el link" es "card".
 - Si el último mensaje del bot ya le dio los datos de pago (QR, link o Nequi) y espera el comprobante: "ok", "listo", "ya le envío el comprobante", "ya pago" son affirmation, NO purchase_intent. purchase_intent ahí solo si pide otro medio de pago.
 - "faqTopic": "store_location" (solo con general_question) cuando el cliente pregunta por la ubicación/dirección física de la tienda. Robusto a verbos de pedido y typos.
 
@@ -399,6 +399,7 @@ EJEMPLOS:
 "necesito la dirección" → {"primary":{"intent":"general_question","faqTopic":"store_location"},"secondary":null}
 "¿puedo cambiar mi dirección de entrega?" → {"primary":{"intent":"general_question"},"secondary":null}
 "solo eso" (el bot acaba de preguntar "¿Le agrego algo más?" y hay carrito) → {"primary":{"intent":"order_complete"},"secondary":null}
+"voy a pagar" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"none"},"secondary":null}
 "¿puedo pagar con tarjeta?" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
 "me pasas el link de pago" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
 "mándame el link" (el bot acaba de enviar el QR) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
@@ -538,7 +539,7 @@ const NLU_INTENT_SCHEMA = {
 		recommendFromList: { type: 'boolean' },
 		asksPresentation: { type: 'boolean' },
 		faqTopic: { type: 'string', enum: ['store_location'] },
-		paymentMethod: { type: 'string', enum: ['card', 'nequi', 'transfer'] },
+		paymentMethod: { type: 'string', enum: ['none', 'card', 'nequi', 'transfer'] },
 	},
 	required: ['intent', 'reasoning', 'changes'],
 	additionalProperties: false,
@@ -838,7 +839,7 @@ export class OpenAIService {
 			.slice(-CONVERSATION_HISTORY_MAX_TURNS * 2)
 			.map(turn => ({
 				role: turn.role === 'user' ? ('user' as const) : ('assistant' as const),
-				content: turn.text.slice(0, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
+				content: truncateText(turn.text, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
 			}));
 
 		const response = await this.client.chat.completions.create({
@@ -934,7 +935,7 @@ export class OpenAIService {
 		// Último mensaje del bot (ayuda a interpretar intención)
 		if (lastBotMessage && recentHistory.length === 0) {
 			ctxLines.push(
-				`[último mensaje del bot]: "${lastBotMessage.slice(0, 200)}"`,
+				`[último mensaje del bot]: "${truncateText(lastBotMessage, 200)}"`,
 			);
 		}
 
@@ -2001,7 +2002,7 @@ export class OpenAIService {
 					(grandTotalFormatted ? `\nTotal: ${grandTotalFormatted}` : '') +
 					'\n\nAl final pregunta si todo está correcto para generar la cotización. Varía la frase de cierre.' +
 					(ctx.lastBotMessage
-						? `\n\nIMPORTANTE: tu mensaje anterior fue: "${ctx.lastBotMessage.slice(0, 200)}". NO repitas la misma frase de apertura ni la misma frase de cierre; usa formulaciones distintas para que no suene repetitivo.`
+						? `\n\nIMPORTANTE: tu mensaje anterior fue: "${truncateText(ctx.lastBotMessage, 200)}". NO repitas la misma frase de apertura ni la misma frase de cierre; usa formulaciones distintas para que no suene repetitivo.`
 						: ''),
 			);
 		} else if (ctx.intent === 'purchase_intent') {
@@ -2102,7 +2103,7 @@ export class OpenAIService {
 						: '') +
 					'\n\nAl final pregunta si todo está correcto para proceder con el pago. Varía la frase de cierre.' +
 					(ctx.lastBotMessage
-						? `\n\nIMPORTANTE: tu mensaje anterior fue: "${ctx.lastBotMessage.slice(0, 200)}". NO repitas la misma frase de apertura ni la misma frase de cierre; usa formulaciones distintas para que no suene repetitivo.`
+						? `\n\nIMPORTANTE: tu mensaje anterior fue: "${truncateText(ctx.lastBotMessage, 200)}". NO repitas la misma frase de apertura ni la misma frase de cierre; usa formulaciones distintas para que no suene repetitivo.`
 						: ''),
 			);
 		} else if (ctx.intent === 'awaiting_payment_confirmation') {
@@ -2165,7 +2166,7 @@ export class OpenAIService {
 				);
 			} else if (ctx.lastBotMessage) {
 				parts.push(
-					`\nEsta es una conversación ya activa — NO apliques las reglas de SALUDO INICIAL. El cliente saluda de nuevo sin responder la pregunta anterior. Tu último mensaje fue: "${ctx.lastBotMessage.slice(0, 200)}". Vuelve a formular esa misma pregunta de forma breve y natural. UNA SOLA frase. PROHIBIDO añadir "¿En qué le puedo ayudar?" ni ninguna otra pregunta adicional.`,
+					`\nEsta es una conversación ya activa — NO apliques las reglas de SALUDO INICIAL. El cliente saluda de nuevo sin responder la pregunta anterior. Tu último mensaje fue: "${truncateText(ctx.lastBotMessage, 200)}". Vuelve a formular esa misma pregunta de forma breve y natural. UNA SOLA frase. PROHIBIDO añadir "¿En qué le puedo ayudar?" ni ninguna otra pregunta adicional.`,
 				);
 			}
 		}
