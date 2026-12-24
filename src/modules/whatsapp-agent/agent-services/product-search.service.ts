@@ -471,16 +471,37 @@ export class ProductSearchService {
 				// "Dos ceras APF" calza con la de palma y con la de soya: no se elige por
 				// el cliente, se le pregunta. Solo cuentan los productos que tienen todas
 				// las palabras de lo pedido, no los parecidos que trae la búsqueda
-				const matching = result.products.filter(p =>
+				let matching = result.products.filter(p =>
 					allHintWordsMatch(item.productHint, p.name),
 				);
+				// Con peso o volumen pedido, solo cuentan los productos que lo pueden
+				// cumplir: "7 kilos de parafina" calza por nombre con la granulada (kg) y
+				// con la líquida (lt), pero solo la granulada se vende por kilo. Sin esto
+				// se preguntaba "¿cuál?" con una sola opción.
+				const listMeasure = item.variantHint
+					? detectRequestedMeasure(item.variantHint)
+					: null;
+				if (matching.length > 1 && listMeasure) {
+					const fitting = matching.filter(p =>
+						p.variants.some(v => {
+							const amount = variantAmountIn(v.name, listMeasure.dimension);
+							return (
+								v.totalQty > 0 &&
+								amount !== null &&
+								amount > 0 &&
+								listMeasure.base % amount === 0
+							);
+						}),
+					);
+					if (fitting.length === 1) matching = fitting;
+				}
 				if (matching.length > 1) {
 					productChoices.push(
 						choiceFrom(
 							item.productHint,
 							qtyRequested,
 							matching,
-							item.variantHint ? detectRequestedMeasure(item.variantHint) : null,
+							listMeasure,
 						),
 					);
 					continue;

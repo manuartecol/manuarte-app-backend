@@ -368,7 +368,7 @@ CAMPOS (incluir SOLO cuando apliquen):
 - "variantHint": tamaño/presentación EXACTO como lo dice el cliente ("5 kilos", "20 ml", "1 litro", "500 gramos", "bloque", "caja de 10 kilos", "de a kilo"). NUNCA conviertas las unidades ni traduzcas un peso a una forma. SIEMPRE texto libre. Solo para select_product/search_product (en edit_cart usa los campos del change).
 - "searchQuery": para search_product, general_question y request_quote. Nombre del producto SIN frases de uso ("para hacer X") ni cantidad, pero CONSERVA todo lo que lo distingue ("de vaso", "apf", "de soya", color, aroma) y "para velas"/"para jabones" si forman parte del nombre. "10 kilos de cera de palma de vaso" → "cera de palma de vaso", NUNCA "cera de palma".
 - "productHint" (productList): mismas reglas que searchQuery: las palabras del cliente completas, sin cantidad ni presentación.
-- "productList": array {productHint, quantity, variantHint?} para multi_product_add o request_quote. En request_quote con productos ("cotízame cera apf", "cotízame 3 mechas") SIEMPRE llena productList (quantity 1 si no la dijo).
+- "productList": array {productHint, quantity, variantHint?, weightText?} para multi_product_add o request_quote. Si el cliente pide por peso o volumen ("2 kg de cera de palma", "500 ml de glicerina"), ponlo en weightText y quantity 1; NUNCA omitas ese producto. En request_quote con productos ("cotízame cera apf", "cotízame 3 mechas") SIEMPRE llena productList (quantity 1 si no la dijo).
 - "needsClarification": true cuando falta información crítica.
 - "recommendFromList": true (solo con general_question) cuando el cliente pide que le recomiendes/sugieras cuál elegir entre los productos ya mostrados.
 - "asksPresentation": true (solo con search_product) cuando el cliente PREGUNTA si existe una presentación de un tamaño concreto, es decir, el tamaño del empaque ("¿no tienes de 10 kg?", "¿la tienes en 500 ml?", "te pregunto si tienes la que viene en 10 kilos", "¿hay caja de 10 kilos?"). El tamaño va igual en variantHint. NO cuando pregunta por una CANTIDAD del producto ("¿tienen 10 kilos de cera?" es cantidad) ni cuando ordena ("dame la de 1 kg").
@@ -429,6 +429,7 @@ EJEMPLOS CON REASONING (edit_cart) - ESTOS SON OBLIGATORIOS:
 → {"primary":{"intent":"edit_cart","reasoning":"Cliente fija cantidades totales: jazmin a 4 y brisa marina a 4","changes":[{"action":"set","cartIndex":1,"product":"Fragancia Jazmin","quantity":4},{"action":"set","cartIndex":2,"product":"Fragancia Brisa Marina","quantity":4}]},"secondary":null}
 
 "necesito 5 kilos de cera y 3 fragancias" (sin productos en carrito) → {"primary":{"intent":"multi_product_add"},"secondary":null}
+"dame 2 kg de cera de palma y 1 fragancia de avena de 20 ml" → {"primary":{"intent":"multi_product_add","productList":[{"productHint":"cera de palma","quantity":1,"weightText":"2 kg"},{"productHint":"fragancia de avena","quantity":1,"variantHint":"20 ml"}]},"secondary":null}
 
 "un bloque de white y uno de transparente" (sin carrito) → {"primary":{"intent":"multi_product_add","productList":[{"productHint":"white","quantity":1,"variantHint":"bloque"},{"productHint":"transparente","quantity":1,"variantHint":"bloque"}]},"secondary":null}
 
@@ -530,8 +531,9 @@ const NLU_INTENT_SCHEMA = {
 					productHint: { type: 'string' },
 					quantity: { type: 'integer' },
 					variantHint: { type: 'string' },
+					weightText: { type: 'string' },
 				},
-				required: ['productHint', 'quantity'],
+				required: ['productHint'],
 				additionalProperties: false,
 			},
 		},
@@ -577,6 +579,10 @@ export interface OpenAICartItem {
 
 export interface OpenAIContext {
 	userMessage: string;
+	/** Ya se le enviaron los datos de pago y se espera el comprobante: se responde
+	 * solo lo que preguntó, sin cerrar con otra pregunta. El recordatorio del
+	 * comprobante lo agrega quien llama. */
+	awaitingReceipt?: boolean;
 	products?: OpenAIProduct[];
 	hasMoreProducts?: boolean;
 	isShowingMore?: boolean;
@@ -800,6 +806,24 @@ const stripTrailingDispositionCloser = (text: string): string => {
 };
 
 /**
+ * Quita del final las oraciones de cierre: una pregunta o un ofrecimiento de
+ * ayuda ("Si necesita más información, …", "Estoy aquí para …"). Solo se usa
+ * mientras se espera el comprobante (ver generateReply). Nunca deja el texto vacío.
+ */
+const RECEIPT_CLOSER_SENTENCE =
+	/^(?:¿.*\?|si (?:necesita|desea|tiene|requiere|quiere)\b.*|.*\b(?:estoy aqu[ií]|aqu[ií] estoy|aqu[ií] estamos|a la orden|a sus [oó]rdenes|para lo que necesite|con gusto le ayudo|puedo ayudarle|para ayudarle|para servirle|quedo atenta|quedo pendiente).*)$/i;
+const stripReceiptCloser = (text: string): string => {
+	let out = text.trim();
+	for (let i = 0; i < 2; i++) {
+		// Última oración: lo que sigue al último salto de línea o fin de oración.
+		const m = out.match(/^([\s\S]*?[.!?\n])\s*([^.!?\n]+[.!?]?)$/);
+		if (!m || !RECEIPT_CLOSER_SENTENCE.test(m[2].trim())) break;
+		out = m[1].trim();
+	}
+	return out;
+};
+
+/**
  * Preguntas de bienvenida aprobadas (exclusivas del saludo inicial). Se elige
  * UNA al azar de forma determinística y se inyecta en el prompt, porque pedirle
  * al modelo "elige al azar" no funciona: imita el historial y termina usando
@@ -882,6 +906,11 @@ export class OpenAIService {
 		) {
 			reply = stripTrailingDispositionCloser(reply);
 		}
+		// Esperando el comprobante, quien llama agrega el recordatorio justo
+		// después: un cierre del modelo ("¿Algo más?", "Estoy aquí para cualquier
+		// consulta") quedaría como dos cierres seguidos. El prompt ya lo prohíbe,
+		// pero el modelo lo imita del historial; se quita de forma determinística.
+		if (ctx.awaitingReceipt) reply = stripReceiptCloser(reply);
 		return reply;
 	};
 
@@ -1068,21 +1097,28 @@ export class OpenAIService {
 					}))
 			: undefined;
 
+		// El modelo a veces trae el peso como "weightText" (el campo de changes) y
+		// sin quantity: "2 kg de cera de palma" → {productHint, weightText:"2 kg"}.
+		// Antes ese ítem se descartaba entero y Gema decía "no la encontré". Se
+		// normaliza como en changes: el peso va a variantHint y la cantidad es 1.
 		const productList = Array.isArray(raw.productList)
-			? (raw.productList as unknown[]).filter(
-					(
-						e,
-					): e is {
-						productHint: string;
-						quantity: number;
-						variantHint?: string;
-					} =>
-						typeof e === 'object' &&
-						e !== null &&
-						typeof (e as Record<string, unknown>).productHint === 'string' &&
-						typeof (e as Record<string, unknown>).quantity === 'number' &&
-						(e as { quantity: number }).quantity > 0,
-				)
+			? (raw.productList as unknown[]).flatMap(e => {
+					if (typeof e !== 'object' || e === null) return [];
+					const item = e as Record<string, unknown>;
+					if (typeof item.productHint !== 'string' || !item.productHint.trim())
+						return [];
+					const quantity =
+						typeof item.quantity === 'number' && item.quantity > 0
+							? item.quantity
+							: 1;
+					const variantHint =
+						typeof item.variantHint === 'string' && item.variantHint
+							? item.variantHint
+							: typeof item.weightText === 'string' && item.weightText
+								? item.weightText
+								: undefined;
+					return [{ productHint: item.productHint, quantity, variantHint }];
+				})
 			: undefined;
 
 		return {
@@ -1110,6 +1146,11 @@ export class OpenAIService {
 
 	private buildUserContent = (ctx: OpenAIContext): string => {
 		const parts: string[] = [`Cliente: ${ctx.userMessage}`];
+		if (ctx.awaitingReceipt) {
+			parts.push(
+				'\nCONTEXTO: el cliente ya recibió los datos de pago y estamos esperando su comprobante. Responde SOLO lo que pregunta, en pocas líneas. PROHIBIDO cerrar con una pregunta ("¿Necesita algo más?", "¿Algo más?" ni ninguna otra), PROHIBIDO cerrar ofreciendo más ayuda ("Aquí estoy si necesita algo más", "Estoy para lo que necesite") y PROHIBIDO mencionar el pago o el comprobante. Termina con la respuesta misma: el sistema agrega ese recordatorio después de tu respuesta.',
+			);
+		}
 		const currency = ctx.currency ?? 'COP';
 		// Pregunta de bienvenida elegida al azar para este turno (solo se usa en las
 		// ramas de saludo inicial). Inyectarla evita que el modelo repita siempre la

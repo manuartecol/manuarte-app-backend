@@ -1574,6 +1574,7 @@ export class IntentHandlerService {
 		const { text, session, knownCustomerName } = ctx;
 		return this.openai
 			.generateReply({
+				awaitingReceipt: ctx.session.pendingPurchaseFlow?.step === 'awaiting_receipt',
 				userMessage: text,
 				intent: 'smalltalk',
 				knownCustomerName,
@@ -1734,6 +1735,7 @@ export class IntentHandlerService {
 				countryInfo?.currency ?? session.lastCountryInfo?.currency ?? 'USD';
 			return this.openai
 				.generateReply({
+					awaitingReceipt: ctx.session.pendingPurchaseFlow?.step === 'awaiting_receipt',
 					userMessage: text,
 					intent: 'recommend_from_list',
 					recommendationOptions: session.lastProductList,
@@ -1967,6 +1969,7 @@ export class IntentHandlerService {
 				);
 				return this.openai
 					.generateReply({
+						awaitingReceipt: ctx.session.pendingPurchaseFlow?.step === 'awaiting_receipt',
 						userMessage: text,
 						intent: 'general_question',
 						faqClarificationOptions: faqOptions,
@@ -2105,6 +2108,7 @@ export class IntentHandlerService {
 
 		const reply = await this.openai
 			.generateReply({
+				awaitingReceipt: ctx.session.pendingPurchaseFlow?.step === 'awaiting_receipt',
 				userMessage: text,
 				intent: 'general_question',
 				isFirstInteraction,
@@ -2118,10 +2122,7 @@ export class IntentHandlerService {
 				isProductInfoQuestion,
 				conversationHistory: session.conversationHistory,
 			})
-			.catch(
-				() =>
-					'No pude procesar esa consulta en este momento. ¿Le puedo ayudar con algo más del producto?',
-			);
+			.catch(throwAiUnavailable);
 
 		// Sin FAQ ni ficha, Gema respondió con conocimiento general o se disculpó.
 		// Se registra para que el panel y el informe muestren lo que la base de
@@ -2358,9 +2359,9 @@ export class IntentHandlerService {
 				intent === 'general_question'
 					? await this.handleIntentGeneralQuestion(ctx)
 					: await this.handleIntentSmalltalk(ctx);
-			// El modelo ve el último mensaje (los datos de pago) y a veces ya cierra
-			// recordando el comprobante: agregarlo otra vez lo duplica.
-			return /comprobante/i.test(answer) ? answer : `${answer}\n\n${reminder}`;
+			// La respuesta se redacta con awaitingReceipt: sin pregunta de cierre ni
+			// mención del pago, así el recordatorio va una sola vez y al final.
+			return `${answer}\n\n${reminder}`;
 		}
 
 		return null;
@@ -2828,13 +2829,15 @@ export class IntentHandlerService {
 				true,
 			);
 			if (existing) {
-				// Mal etiquetado por el modelo: ya está en el carrito → set/increase
+				// Mal etiquetado por el modelo: ya está en el carrito. "new" es una orden
+				// de AGREGAR ("agrégame otra fragancia de avena"), así que las unidades se
+				// suman (increase). Antes se fijaba la cantidad (set) y "agrégame 1 más"
+				// sobre 1 quedaba en 1: "ya estaba en esa cantidad". Un peso ("2 kilos")
+				// sí se fija: el cliente dice cuánto quiere en total. El arrastre de un
+				// ítem de otro turno lo frena la guarda de mención de applyCartChange.
 				const redirected: CartChange = {
 					...change,
-					action:
-						change.quantity !== undefined || change.weightText
-							? 'set'
-							: 'increase',
+					action: change.weightText ? 'set' : 'increase',
 					cartIndex: cart.indexOf(existing) + 1,
 				};
 				return this.applyCartChange(
