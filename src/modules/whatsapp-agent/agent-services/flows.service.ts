@@ -14,7 +14,12 @@ import { WhatsAppService } from '../../whatsapp/service';
 import { QuoteStatus } from '../../quote/types';
 import { calculateTotals, formatCurrency } from '../../docs/utils';
 import { ENV } from '../../../config/env';
-import { formatPrice, normalizeText } from '../utils';
+import {
+	formatPrice,
+	normalizeText,
+	pickVariant,
+	receiptReminder,
+} from '../utils';
 import { ProductSearchService } from './product-search.service';
 import { stripCallingCode, isFarewellOnly } from '../helpers/intent-detection';
 import { mapCartToQuoteItems } from '../helpers/cart-helpers';
@@ -191,10 +196,10 @@ export class FlowsService {
 
 		if (isoCode === 'CO') {
 			const caption =
-				`Le comparto el QR para que realice el pago por transferencia.\n\n` +
+				`Le dejo el QR para que haga la transferencia.\n\n` +
 				(totalStr ? `Total: ${totalStr}\n\n` : '') +
 				`Ref: ${paymentRef}\n\n` +
-				`Cuando realice el pago, envíenos el comprobante (imagen o PDF) 📸`;
+				receiptReminder();
 			const sent = await this.sendBancolombiaQrImage(
 				phoneNumber,
 				botPhoneNumberId,
@@ -208,10 +213,10 @@ export class FlowsService {
 		}
 
 		return (
-			`Para completar su pedido, realice el pago por transferencia:\n\n${ENV.PAYMENT_QR_EC_INFO}\n\n` +
+			`Estos son los datos para la transferencia:\n\n${ENV.PAYMENT_QR_EC_INFO}\n\n` +
 			(totalStr ? `Total: ${totalStr}\n\n` : '') +
 			`Ref: ${paymentRef}\n\n` +
-			`Cuando realice el pago, envíenos el comprobante (imagen o PDF) 📸`
+			receiptReminder()
 		);
 	};
 
@@ -256,7 +261,7 @@ export class FlowsService {
 						userMessage: text,
 						intent: 'awaiting_customer_data',
 					})
-					.catch(() => `Me falta ${missing}. ¿Me lo compartes?`);
+					.catch(() => `¿Me regala ${missing}, por favor?`);
 			}
 
 			flow.collectedData = { ...flow.collectedData, fullName, dni };
@@ -266,7 +271,7 @@ export class FlowsService {
 				.generateReply({ userMessage: text, intent: 'awaiting_address' })
 				.catch(
 					() =>
-						'Perfecto. Ahora necesito su dirección de entrega y la ciudad, por favor.',
+						'Perfecto. ¿Me regala por favor la dirección y la ciudad de entrega?',
 				);
 		}
 
@@ -280,18 +285,18 @@ export class FlowsService {
 					.generateReply({ userMessage: text, intent: 'awaiting_address' })
 					.catch(
 						() =>
-							'Necesito su dirección de entrega para continuar. ¿Me la comparte?',
+							'¿Me regala la dirección de entrega, por favor?',
 					);
 			}
 
 			flow.collectedData = { ...flow.collectedData, location };
 
-			if (!cityText) return '¿Y en qué ciudad estás?';
+			if (!cityText) return '¿Y en qué ciudad le hacemos la entrega, por favor?';
 
 			const resolved = await this.resolveCity(cityText, isoCode, true);
 
 			if (!resolved.city && resolved.candidates.length === 0) {
-				return `No encontré la ciudad "${cityText}". ¿Puedes escribirla de nuevo?`;
+				return `No me aparece la ciudad "${cityText}". ¿Me la escribe de nuevo, por favor?`;
 			}
 
 			if (resolved.city) {
@@ -338,7 +343,7 @@ export class FlowsService {
 					.catch(() => '¿Confirmo con estos datos?');
 			}
 
-			return `No le entendí. ${this.cityQuestion(candidates)}`;
+			return `Disculpe, no me quedó claro. ${this.cityQuestion(candidates)}`;
 		}
 
 		return null;
@@ -427,7 +432,7 @@ export class FlowsService {
 		const list = candidates
 			.map((c, i) => `${i + 1}. ${c.name}, ${c.regionName}`)
 			.join('\n');
-		return `¿Cuál es su ciudad?\n${list}`;
+		return `¿Me dice por favor cuál es su ciudad?\n${list}`;
 	};
 
 	/**
@@ -499,26 +504,27 @@ export class FlowsService {
 		// Permitir cancelar el flujo
 		if (/\b(cancelar|cancelalo|dejalo|olvidalo)\b/i.test(normalizedText)) {
 			session.pendingQuoteFlow = null;
-			return 'Listo, cancelé el proceso de cotización. ¿Necesitas algo más?';
+			return pickVariant([
+				'Listo, dejamos la cotización ahí. Si más adelante la necesita, me escribe.',
+				'Entendido, no hay problema. Cuando quiera retomarla, aquí estoy.',
+			]);
 		}
 
 		// Si el cliente agradece en medio del flujo, reconocer y retomar el paso actual
 		if (isFarewellOnly(normalizedText)) {
 			const stepPrompts: Record<string, string> = {
 				awaiting_cart_confirmation:
-					'¡Con gusto! Para generar su cotización, ¿confirma los productos en su pedido?',
+					'Con gusto. ¿Le armo la cotización con esos productos?',
 				awaiting_customer_data:
-					'¡Con gusto! Para continuar necesito su nombre completo y número de cédula.',
+					'Con gusto. Para la cotización me regala por favor su nombre completo y su cédula.',
 				awaiting_address:
-					'¡Con gusto! Para continuar necesito su dirección y ciudad de entrega.',
+					'Con gusto. ¿Por favor me regala la dirección y la ciudad de entrega?',
 				awaiting_city_selection:
-					'¡Con gusto! Por favor indíqueme la ciudad de entrega para continuar.',
+					'Con gusto. ¿Me dice por favor en qué ciudad le hacemos la entrega?',
 				awaiting_confirmation:
-					'¡Con gusto! Por favor confirme si los datos están correctos para generar la cotización.',
+					'Con gusto. ¿Me confirma por favor si los datos están bien para armarle la cotización?',
 			};
-			return (
-				stepPrompts[flow.step] ?? '¡Con gusto! Continuamos con su cotización.'
-			);
+			return stepPrompts[flow.step] ?? 'Con gusto. Sigamos con su cotización.';
 		}
 
 		// Manejar el paso de confirmación del carrito antes de iniciar el flujo de datos
@@ -563,7 +569,7 @@ export class FlowsService {
 					})
 					.catch(
 						() =>
-							`¡Hola de nuevo, ${existingCustomer.fullName}! Ya tengo sus datos registrados. ¿Procedemos con la cotización?`,
+							'Ya tengo sus datos de la vez pasada. ¿Le armo la cotización con esos?',
 					);
 			} else {
 				flow.step = 'awaiting_customer_data';
@@ -575,7 +581,7 @@ export class FlowsService {
 					})
 					.catch(
 						() =>
-							'¡Claro! Para armarle la cotización necesito su nombre completo y su número de cédula.',
+							'Claro. Para armarle la cotización me regala su nombre completo y su cédula, por favor.',
 					);
 			}
 		}
@@ -677,7 +683,7 @@ export class FlowsService {
 							lastBotMessage: session.lastBotMessage ?? undefined,
 						})
 						.catch(
-							() => '¿Confirmo la cotización con estos datos actualizados?',
+							() => 'Listo, quedó corregido. ¿Le armo la cotización con estos datos?',
 						);
 				}
 
@@ -694,7 +700,7 @@ export class FlowsService {
 
 				if (items.length === 0) {
 					session.pendingQuoteFlow = null;
-					return 'No hay productos válidos en su pedido para generar la cotización.';
+					return 'Todavía no tengo productos anotados para armarle la cotización. ¿Qué le anoto?';
 				}
 
 				// Si no tenemos customerId, buscar persona existente por DNI
@@ -853,11 +859,14 @@ export class FlowsService {
 					return `Su cotización #${serial} quedó registrada, pero no pude adjuntarle el documento en este momento. Si lo necesita, pídame hablar con un asesor y se lo enviarán. ¿Desea proceder con el pago?`;
 				}
 
-				return 'Con gusto le ayudo a completar la compra ¿Desea proceder con el pago?';
+				return pickVariant([
+					'Ahí le dejé la cotización. ¿Le paso de una vez los datos para el pago?',
+					'Listo, ahí tiene su cotización. Si quiere, le paso los datos para pagar.',
+				]);
 			} catch (error) {
 				console.error('[WhatsApp Agent] Error creating quote:', error);
 				session.pendingQuoteFlow = null;
-				return 'Hubo un problema generando la cotización. Por favor intenta de nuevo o contacta a nuestro equipo.';
+				return 'Disculpe, se me presentó un problema armando la cotización. ¿Me la vuelve a pedir en un momento?';
 			}
 		}
 
@@ -894,30 +903,32 @@ export class FlowsService {
 			)
 		) {
 			session.pendingPurchaseFlow = null;
-			return 'Listo, cancelé el proceso de compra. ¿Necesita algo más?';
+			return pickVariant([
+				'Entendido, no hay problema. Si más adelante necesita algo, me escribe.',
+				'Listo, lo dejamos así entonces. Cuando quiera retomarlo, aquí estoy.',
+			]);
 		}
 
 		// Si el cliente agradece en medio del flujo, reconocer y retomar el paso actual
 		if (isFarewellOnly(normalizedText)) {
 			const stepPrompts: Record<string, string> = {
 				awaiting_out_of_stock_resolution:
-					'¡Con gusto! ¿Desea continuar con los productos disponibles o prefiere una alternativa?',
+					'Con gusto. ¿Seguimos con lo que hay disponible o prefiere otra opción?',
 				awaiting_quote_confirmation:
-					'¡Con gusto! Por favor confirme si desea proceder con la compra a partir de su cotización.',
+					'Con gusto. ¿Le paso los datos para pagar lo de la cotización?',
 				awaiting_customer_data:
-					'¡Con gusto! Para continuar necesito su nombre completo y número de cédula.',
+					'Con gusto. Para el pedido me regala por favor su nombre completo y su cédula.',
 				awaiting_address:
-					'¡Con gusto! Para continuar necesito su dirección y ciudad de entrega.',
+					'Con gusto. ¿Por favor me regala la dirección y la ciudad de entrega?',
 				awaiting_city_selection:
-					'¡Con gusto! Por favor indíqueme la ciudad de entrega para continuar.',
+					'Con gusto. ¿Me dice por favor en qué ciudad le hacemos la entrega?',
 				awaiting_confirmation:
-					'¡Con gusto! Por favor confirme si los datos están correctos para procesar su compra.',
+					'Con gusto. ¿Me confirma por favor si los datos están bien para seguir con el pago?',
 				awaiting_payment_confirmation:
-					'¡Con gusto! Por favor confirme cuando haya realizado el pago.',
-				awaiting_receipt:
-					'¡Con gusto! Por favor envíeme el comprobante de pago para confirmar su pedido.',
+					'Con gusto. Cuando haga el pago, por favor me avisa.',
+				awaiting_receipt: `Con gusto. ${receiptReminder()}`,
 			};
-			return stepPrompts[flow.step] ?? '¡Con gusto! Continuamos con su compra.';
+			return stepPrompts[flow.step] ?? 'Con gusto. Sigamos con su pedido.';
 		}
 
 		// ── Paso 0b: resolución de ítems sin stock suficiente ──
@@ -1032,7 +1043,7 @@ export class FlowsService {
 					})
 					.catch(
 						() =>
-							`¡Hola de nuevo, ${existingCustomer.fullName}! Ya tengo sus datos. ¿Procedemos con la compra?`,
+							'Ya tengo sus datos de la vez pasada. ¿Seguimos con esos para el pago?',
 					);
 			} else {
 				flow.collectedData = { phoneNumber: localPhone };
@@ -1044,7 +1055,7 @@ export class FlowsService {
 					})
 					.catch(
 						() =>
-							'¡Perfecto! Para procesar su compra necesito su nombre completo y su número de cédula.',
+							'Perfecto. Para el pedido me regala su nombre completo y su cédula, por favor.',
 					);
 			}
 		}
@@ -1057,7 +1068,7 @@ export class FlowsService {
 			const decision = await this.openai.classifyConfirmationReply(
 				text,
 				session.lastBotMessage ??
-					'Con gusto le ayudo a completar la compra. ¿Desea proceder con el pago?',
+					'¿Le paso los datos para el pago?',
 			);
 
 			// El cliente aplaza o no desea continuar ahora → no mostrar el pago.
@@ -1228,7 +1239,7 @@ export class FlowsService {
 						})
 						.catch(
 							() =>
-								`¡Hola de nuevo, ${existingCustomer.fullName}! Ya tengo sus datos. ¿Procedemos con la compra?`,
+								'Ya tengo sus datos de la vez pasada. ¿Seguimos con esos para el pago?',
 						);
 				} else {
 					flow.collectedData = { phoneNumber: localPhone };
@@ -1240,7 +1251,7 @@ export class FlowsService {
 						})
 						.catch(
 							() =>
-								'¡Claro! Para procesar su compra necesito su nombre completo y su número de cédula.',
+								'Claro. Para el pedido me regala su nombre completo y su cédula, por favor.',
 						);
 				}
 			}
@@ -1337,7 +1348,7 @@ export class FlowsService {
 							purchaseFlowData: flow.collectedData,
 							lastBotMessage: session.lastBotMessage ?? undefined,
 						})
-						.catch(() => '¿Confirmo la compra con estos datos actualizados?');
+						.catch(() => 'Listo, quedó corregido. ¿Seguimos con estos datos?');
 				}
 
 				// Any other message (cart edits, product adds/removes) → let the normal pipeline handle it
@@ -1358,74 +1369,21 @@ export class FlowsService {
 				flow.currency = currency;
 			}
 
-			// Mostrar QR de transferencia y esperar comprobante
-			const paymentRef = crypto.randomUUID();
-			flow.paymentRef = paymentRef;
-			flow.paymentMethod = 'BANK_TRANSFER_RT';
-			flow.step = 'awaiting_receipt';
-
-			// Si al decidir pagar pidió tarjeta o Nequi, se le envía ese medio de una
-			// vez: mostrarle el QR y esperar a que lo pida otra vez sobra.
-			const preferred = flow.preferredPaymentMethod;
-			if (preferred === 'card' || preferred === 'nequi') {
-				const preferredReply = await this.paymentMethodReply(
-					flow,
-					preferred,
-					isoCode,
-					currency,
-				);
-				if (preferredReply) return preferredReply;
-			}
-
-			const totalStr = formatPrice(
-				String(flow.total),
-				flow.currency ?? currency,
-			);
-
-			if (isoCode === 'CO') {
-				const caption =
-					`Le comparto el QR para que realice el pago por transferencia.\n\n` +
-					`Total: ${totalStr}\n\n` +
-					`Ref: ${paymentRef}\n\n` +
-					`Cuando realice el pago, envíenos el comprobante (imagen o PDF) 📸`;
-				const sent = await this.sendBancolombiaQrImage(
-					phoneNumber,
-					botPhoneNumberId,
-					caption,
-				);
-				if (sent) {
-					session.lastBotMessage = caption;
-					return '';
-				}
-				return caption;
-			}
-
-			const itemLines =
-				flow.items.length > 0
-					? flow.items
-							.map(i => {
-								const name = i.variantName
-									? `${i.productName} – ${i.variantName}`
-									: i.productName;
-								return `  • ${i.quantity}x ${name}`;
-							})
-							.join('\n')
-					: '';
-
-			return (
-				`Para completar su pedido, realice el pago por transferencia:\n\n${ENV.PAYMENT_QR_EC_INFO}\n\n` +
-				(itemLines ? `Pedido:\n${itemLines}\n\n` : '') +
-				`Total: ${totalStr}\n\n` +
-				`Ref: ${paymentRef}\n\n` +
-				`Cuando realice el pago, envíenos el comprobante (imagen o PDF) 📸`
-			);
+			return this.presentPayment({
+				flow,
+				session,
+				phoneNumber,
+				botPhoneNumberId,
+				isoCode,
+				currency,
+			});
 		}
 
 		// ── Paso 5: confirmación de pago (compatibilidad sesiones anteriores) ──
 		if (flow.step === 'awaiting_payment_confirmation') {
 			// Transicionar directamente a awaiting_receipt
 			flow.step = 'awaiting_receipt';
-			return 'Por favor envíenos el comprobante de pago (imagen o PDF) para que nuestro equipo pueda verificarlo. 📸';
+			return receiptReminder();
 		}
 
 		// ── Paso 6: esperando recibo ──
@@ -1439,6 +1397,97 @@ export class FlowsService {
 		if (flow.step === 'awaiting_receipt') return null;
 
 		return null;
+	};
+
+	/**
+	 * Envía los datos para pagar el pedido del flujo y lo deja esperando el
+	 * comprobante: QR de Bancolombia (CO) o datos de transferencia (EC), o el medio
+	 * que el cliente pidió (tarjeta o Nequi). Genera una referencia nueva.
+	 * `intro` reemplaza la frase inicial (p. ej. al rehacer el pago tras cambiar
+	 * el pedido). Devuelve '' cuando ya envió el QR como imagen con su texto.
+	 */
+	presentPayment = async ({
+		flow,
+		session,
+		phoneNumber,
+		botPhoneNumberId,
+		isoCode,
+		currency,
+		intro,
+	}: {
+		flow: PendingPurchaseFlow;
+		session: UserSession;
+		phoneNumber: string;
+		botPhoneNumberId: string;
+		isoCode: string;
+		currency: string;
+		intro?: string;
+	}): Promise<string> => {
+		// Mostrar QR de transferencia y esperar comprobante
+		const paymentRef = crypto.randomUUID();
+		flow.paymentRef = paymentRef;
+		flow.paymentMethod = 'BANK_TRANSFER_RT';
+		flow.step = 'awaiting_receipt';
+
+		// Si al decidir pagar pidió tarjeta o Nequi, se le envía ese medio de una
+		// vez: mostrarle el QR y esperar a que lo pida otra vez sobra.
+		const preferred = flow.preferredPaymentMethod;
+		if (preferred === 'card' || preferred === 'nequi') {
+			const preferredReply = await this.paymentMethodReply(
+				flow,
+				preferred,
+				isoCode,
+				currency,
+			);
+			if (preferredReply) {
+				if (!intro) return preferredReply;
+				// La frase de apertura ya anuncia el link: sin su propio encabezado.
+				const body = preferredReply.replace(/^Le dejo el link para pagar con tarjeta:\s*/, '');
+				return `${intro}\n\n${body}`;
+			}
+		}
+
+		const totalStr = formatPrice(String(flow.total), flow.currency ?? currency);
+
+		if (isoCode === 'CO') {
+			const caption =
+				`${intro ?? 'Le dejo el QR para que haga la transferencia.'}\n\n` +
+				`Total: ${totalStr}\n\n` +
+				`Ref: ${paymentRef}\n\n` +
+				receiptReminder();
+			const sent = await this.sendBancolombiaQrImage(
+				phoneNumber,
+				botPhoneNumberId,
+				caption,
+			);
+			if (sent) {
+				session.lastBotMessage = caption;
+				return '';
+			}
+			return caption;
+		}
+
+		const items = flow.items ?? [];
+		const itemLines =
+			items.length > 0
+				? items
+						.map(i => {
+							const name = i.variantName
+								? `${i.productName} – ${i.variantName}`
+								: i.productName;
+							return `  • ${i.quantity}x ${name}`;
+						})
+						.join('\n')
+				: '';
+
+		return (
+			(intro ? `${intro}\n\n` : '') +
+			`Estos son los datos para la transferencia:\n\n${ENV.PAYMENT_QR_EC_INFO}\n\n` +
+			(itemLines ? `Pedido:\n${itemLines}\n\n` : '') +
+			`Total: ${totalStr}\n\n` +
+			`Ref: ${paymentRef}\n\n` +
+			receiptReminder()
+		);
 	};
 
 	/**
@@ -1463,7 +1512,7 @@ export class FlowsService {
 				`Para pagar por Nequi:\n\n${this.paymentLinkService.getNequiInfo()}\n\n` +
 				`Concepto/Ref: ${flow.paymentRef}\n` +
 				(totalStr ? `Total: ${totalStr}\n\n` : '') +
-				`Envíenos el comprobante cuando complete el pago. 📸`
+				receiptReminder()
 			);
 		}
 
@@ -1484,13 +1533,13 @@ export class FlowsService {
 			flow.paymentMethod = isoCode === 'CO' ? 'BOLD' : 'PAYPHONE';
 			flow.paymentLink = link;
 			return (
-				`Aquí tiene su link de pago:\n\n🔗 ${link}\n\n` +
+				`Le dejo el link para pagar con tarjeta:\n\n🔗 ${link}\n\n` +
 				`Ref: ${flow.paymentRef}\n` +
 				(totalStr ? `Total: ${totalStr}\n\n` : '') +
-				`Cuando realice el pago, envíenos el comprobante. 📸`
+				receiptReminder()
 			);
 		} catch {
-			return 'Hubo un problema generando el link de pago. Inténtelo de nuevo o contáctenos.';
+			return 'Disculpe, no me cargó el link de pago en este momento. Si le sirve, puede pagar por transferencia o por Nequi.';
 		}
 	};
 }

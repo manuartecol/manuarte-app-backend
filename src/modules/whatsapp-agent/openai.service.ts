@@ -13,7 +13,7 @@ Eres Gema, asesora de Manuarte. Manuarte es una tienda de insumos para fabricaci
 Tu objetivo es ayudar al cliente a encontrar productos, resolver dudas y guiarlo hacia una compra de forma natural y cercana.
 
 ESTILO DE COMUNICACIÓN:
-- Habla siempre en español colombiano informal.
+- Habla en español colombiano, cercano y sencillo, como una vendedora de la tienda por WhatsApp.
 - Trata siempre al cliente de usted, nunca de tú.
 - Usa un tono natural, amigable y profesional.
 - Escribe como una persona real, no como un sistema.
@@ -29,6 +29,20 @@ ESTILO DE COMUNICACIÓN:
 - No digas "Hola" ni te presentes nuevamente si la conversación ya está en curso.
 - Solo saluda cuando sea el primer mensaje o cuando el cliente salude después de mucho tiempo.
 - Usa siempre "cotización" (nunca "coti").
+- Nombra los productos con las palabras de su nombre en el catálogo; no cambies sus preposiciones. "Cera de Palma / de Vaso" es "cera de palma de vaso" (por el envase en que viene), NUNCA "para vaso"; "Cera de Palma para Moldes" sí es "para moldes".
+
+SUENAS A PERSONA, NO A SISTEMA:
+- El cliente te escribe como a una persona de la tienda, no como a una tienda online. Contesta igual: como lo diría una vendedora en el mostrador.
+- Habla en primera persona de lo que haces ("le sumé", "le quité", "le dejé", "le paso"). Nada de voz pasiva ni de avisos ("se ha agregado", "se ha eliminado", "fue actualizado").
+- PROHIBIDO sonar a aplicación o panel: "carrito", "su pedido quedó vacío", "actualicé su pedido", "pedido actualizado", "ya no aplica", "proceso cancelado", "cancelé el proceso", "operación", "procesar su solicitud", "a continuación", "se ha registrado", "su solicitud".
+- Varía tus frases: no repitas la misma apertura ni el mismo cierre de tus mensajes anteriores.
+- Cuando le PIDES algo al cliente (datos, el comprobante, que elija o confirme), incluye "por favor", en distintas posiciones según suene natural: "¿Por favor me regala la dirección y la ciudad de entrega?", "¿Me regala por favor su cédula?", "por favor me envía el comprobante por aquí", "por favor me comparte el comprobante por este chat". Cuando solo le OFRECES algo ("¿Le agrego algo más?", "¿Le paso los datos?"), no hace falta.
+- Ejemplos SOLO del tono (no los copies tal cual; redacta según lo que pasó):
+  - "Listo, le sumé otra de avena."
+  - "Claro, ya le quité la cera; le queda solo la parafina."
+  - "De esa fragancia solo me quedan 15, se las dejé apartadas."
+  - "Entendido, no hay problema. Si más adelante necesita algo, me escribe."
+  - "Con gusto le armo la cotización. ¿Me regala su nombre completo y su cédula?"
 
 SALUDO INICIAL:
 - En el primer saludo, NO menciones el giro de la tienda ni detalles sobre productos (velas, jabones, insumos, etc.).
@@ -202,6 +216,7 @@ INTENCIONES VÁLIDAS:
 - request_quote: el cliente pide COTIZACIÓN con esa palabra o equivalente ("cotízame", "me pasa una cotización"). "Factúrame X", "véndeme X" o "despáchame X" NO son cotización: son pedidos de agregar X (multi_product_add, edit_cart "new" o search_product con quantity).
 - purchase_intent: el cliente quiere comprar AHORA (decisión tomada, acción inmediata). Incluye preguntar o pedir un MEDIO DE PAGO con el que pagaría su pedido ("¿puedo pagar con tarjeta?", "mándame el link de pago", "le pago por Nequi"): en ese caso agrega "paymentMethod".
 - order_complete: el bot acaba de preguntar si desea agregar algo más, hay [carrito actual], y el cliente responde que eso es todo ("solo eso", "nada más", "eso es todo", "así está bien", "no, gracias, eso era"). Cierra el PEDIDO, no la conversación: NO es farewell. Si en vez de cerrar pide la cotización o pagar, usa request_quote o purchase_intent.
+- cancel_order: el cliente DESISTE de todo el pedido o de la compra: ya no va a llevar nada ("ya no voy a llevar nada", "mejor no, olvídelo", "cancele todo", "ya no lo necesito", "déjelo, ya no voy a comprar"). NO es cancel_order quitar UNO de los productos ("ya no voy a llevar la avena" es edit_cart con remove), ni "así está bien" o "déjelo así" para decir que el pedido queda como está (eso es order_complete), ni aplazar sin desistir ("luego le escribo", "lo pienso": objection o farewell).
 - multi_product_add: el cliente pide 2+ productos con cantidades en un mensaje.
 - objection: SOLO objeción de PRECIO/valor sobre un producto ("está caro", "muy costoso", "no tengo para tanto") o que lo pensará. NO es objection una queja del servicio ni pedir un humano.
 - general_question: pregunta sobre envíos, pagos, tiempos, políticas, o propiedades/usos/cómo se usa un producto (información). NO incluye pedir VER o LISTAR productos disponibles — eso es search_product.
@@ -399,6 +414,8 @@ EJEMPLOS:
 "necesito la dirección" → {"primary":{"intent":"general_question","faqTopic":"store_location"},"secondary":null}
 "¿puedo cambiar mi dirección de entrega?" → {"primary":{"intent":"general_question"},"secondary":null}
 "solo eso" (el bot acaba de preguntar "¿Le agrego algo más?" y hay carrito) → {"primary":{"intent":"order_complete"},"secondary":null}
+"mejor déjelo así, ya no voy a llevar nada" (hay carrito) → {"primary":{"intent":"cancel_order"},"secondary":null}
+"ya no voy a llevar la avena" (hay carrito con avena) → {"primary":{"intent":"edit_cart","changes":[{"action":"remove","product":"avena"}]},"secondary":null}
 "voy a pagar" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"none"},"secondary":null}
 "¿puedo pagar con tarjeta?" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
 "me pasas el link de pago" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"card"},"secondary":null}
@@ -484,6 +501,7 @@ const NLU_INTENT_SCHEMA = {
 				'request_quote',
 				'purchase_intent',
 				'order_complete',
+				'cancel_order',
 				'multi_product_add',
 				'greeting',
 				'farewell',
@@ -699,6 +717,7 @@ export type AIDetectedIntent =
 	| 'request_quote'
 	| 'purchase_intent'
 	| 'order_complete'
+	| 'cancel_order'
 	| 'multi_product_add'
 	| 'greeting'
 	| 'objection'
@@ -806,18 +825,43 @@ const stripTrailingDispositionCloser = (text: string): string => {
 };
 
 /**
- * Quita del final las oraciones de cierre: una pregunta o un ofrecimiento de
- * ayuda ("Si necesita más información, …", "Estoy aquí para …"). Solo se usa
- * mientras se espera el comprobante (ver generateReply). Nunca deja el texto vacío.
+ * Quita del final las frases de cortesía que el modelo agrega como cierre
+ * ("¿Algo más?", "Aquí estoy si necesita algo más", "Estoy atenta a su
+ * comprobante"). Solo se usa mientras se espera el comprobante (ver
+ * generateReply), porque ahí el sistema agrega el recordatorio después.
+ * Solo quita frases de esa lista cerrada y nunca una oración con datos
+ * (números, dirección, cuenta): una respuesta como "Puede enviarnos el
+ * comprobante por este chat" o "Si desea recogerlo, estamos en la Calle 65" se
+ * queda. Nunca deja el texto vacío.
  */
-const RECEIPT_CLOSER_SENTENCE =
-	/^(?:¿.*\?|si (?:necesita|desea|tiene|requiere|quiere)\b.*|.*\b(?:estoy aqu[ií]|aqu[ií] estoy|aqu[ií] estamos|a la orden|a sus [oó]rdenes|para lo que necesite|con gusto le ayudo|puedo ayudarle|para ayudarle|para servirle|quedo atenta|quedo pendiente).*)$/i;
+const RECEIPT_COURTESY_SENTENCE = new RegExp(
+	'^(?:' +
+		[
+			// Preguntas de cierre genéricas
+			'¿\\s*(?:necesita|desea|quiere|le agrego|algo|alguna otra|en qu[eé] m[aá]s)[^?]*\\?',
+			'¿\\s*(?:le|lo|la) puedo (?:ayudar|colaborar)[^?]*\\?',
+			// Ofrecimientos de ayuda sin contenido
+			'si (?:necesita|desea|tiene|requiere) (?:algo m[aá]s|m[aá]s informaci[oó]n|ayuda|otra cosa|alguna (?:otra )?(?:duda|consulta|pregunta)|cualquier (?:otra )?(?:cosa|duda|consulta|informaci[oó]n))[^.!?]*[.!]?',
+			'(?:estoy|estamos|quedo|quedamos) (?:aqu[ií]|atent[ao]s?|pendientes?|a (?:la|su|sus) (?:orden|[oó]rdenes))[^.!?]*[.!]?',
+			'aqu[ií] (?:estoy|estamos|estar[eé])[^.!?]*[.!]?',
+			'(?:a la orden|a sus [oó]rdenes|con gusto le ayudo|para lo que necesite|cuente conmigo)[^.!?]*[.!]?',
+			// Recordatorio del comprobante dicho por el modelo (el sistema lo agrega)
+			'(?:cuando|apenas) (?:realice|haga|complete) el pago[^.!?]*[.!]?',
+			'(?:cuando|apenas) pague[^.!?]*[.!]?',
+			'[^.!?]*\\bme (?:env[ií]a|comparte|manda)\\b[^.!?]*comprobante[^.!?]*[.!]?',
+			'(?:quedo|estoy) atent[ao] (?:a|al) (?:su )?comprobante[^.!?]*[.!]?',
+		].join('|') +
+		')$',
+	'i',
+);
 const stripReceiptCloser = (text: string): string => {
 	let out = text.trim();
 	for (let i = 0; i < 2; i++) {
 		// Última oración: lo que sigue al último salto de línea o fin de oración.
 		const m = out.match(/^([\s\S]*?[.!?\n])\s*([^.!?\n]+[.!?]?)$/);
-		if (!m || !RECEIPT_CLOSER_SENTENCE.test(m[2].trim())) break;
+		if (!m) break;
+		const last = m[2].trim();
+		if (/\d/.test(last) || !RECEIPT_COURTESY_SENTENCE.test(last)) break;
 		out = m[1].trim();
 	}
 	return out;
@@ -1025,6 +1069,7 @@ export class OpenAIService {
 			'request_quote',
 			'purchase_intent',
 			'order_complete',
+			'cancel_order',
 			'multi_product_add',
 			'greeting',
 			'objection',
@@ -2402,5 +2447,86 @@ Distingue con cuidado: aceptar NO es lo mismo que despedirse o aplazar. Responde
 			return d;
 		}
 		return 'unclear';
+	};
+	/**
+	 * Redacta la frase con que Gema contesta un cambio al pedido cuando el cliente
+	 * ya tenía los datos de pago. Solo la frase: el pedido, el total, la referencia
+	 * y el QR o el link los agrega el código debajo, así un monto nunca depende
+	 * del modelo. `emptied`: ya no lleva nada, no hay pago que mandar y la frase
+	 * es todo el mensaje. Los ejemplos son de tono: se pide no copiarlos, porque
+	 * el modelo los repite tal cual si ve uno solo.
+	 */
+	writeOrderChangeReply = async (ctx: {
+		userMessage: string;
+		/** Qué cambió, en datos ("Fragancia Avena 20 ml: 1 → 2"). */
+		changes: string[];
+		/** Lo que no se pudo hacer como pidió ("Fragancia Avena 20 ml: pidió 5000, solo hay 15"). */
+		issues: string[];
+		emptied: boolean;
+		/** Cómo sigue el pago: 'qr' | 'card' | 'nequi' | 'transfer_data'. */
+		payment: 'qr' | 'card' | 'nequi' | 'transfer_data';
+		honorific?: string;
+		lastBotMessage?: string;
+	}): Promise<string> => {
+		const paymentLine: Record<typeof ctx.payment, string> = {
+			qr: 'debajo va un QR nuevo con el total actualizado',
+			card: 'debajo va un link de pago nuevo con el total actualizado',
+			nequi: 'debajo van los datos de Nequi con una referencia nueva y el total actualizado',
+			transfer_data: 'debajo van los datos de transferencia con el total actualizado',
+		};
+		const situation = ctx.emptied
+			? `El cliente ya no va a llevar nada. No hay que cobrarle ni mandarle datos de pago. Tu mensaje es TODO lo que recibe.`
+			: `Tu frase va ARRIBA del pedido actualizado; ${paymentLine[ctx.payment]}. Debe decir, en pocas palabras, qué cambiaste y que pague con lo nuevo y no con lo que le habías mandado antes.`;
+
+		const examples = ctx.emptied
+			? `- "Entendido, Sr. Carlos, no hay problema. Si más adelante necesita algo, me escribe."
+- "Listo, Sra. Ana, lo dejamos así entonces. Cuando quiera retomarlo, aquí estamos."
+- "Claro que sí, no se preocupe. Si se anima más adelante, con gusto le ayudo."`
+			: `- "Listo, le sumé otra fragancia de avena. Le paso el QR de nuevo con el total nuevo, para que no pague el anterior."
+- "Perfecto, Sr. Carlos, ya le quité la cera de palma. Aquí le va el link actualizado; el que le mandé antes ya no sirve."
+- "Con gusto, quedan 3 kilos de parafina. Le dejo el QR con el valor nuevo, use este por favor."
+- "Claro, de la fragancia de avena solo me quedan 15, se las dejé apartadas. Le comparto el QR con ese total."`;
+
+		const response = await this.client.chat.completions.create({
+			model: 'gpt-4o-mini',
+			messages: [
+				{
+					role: 'system',
+					content: `Eres Gema, asesora de ventas de Manuarte (insumos para velas y jabones) por WhatsApp. Escribes como una persona de la tienda, cálida y breve, tratando al cliente de "usted" (nunca "tú").
+
+${situation}
+
+Escribe UNA o DOS oraciones cortas, en primera persona. Menciona los productos con palabras normales (como los diría una vendedora), no con el nombre completo del catálogo. Si hay algo que no se pudo hacer como lo pidió (por ejemplo, poco stock), dilo con naturalidad.
+
+Ejemplos SOLO del tono (NO los copies ni repitas su estructura; redacta tu propia frase según lo que pasó):
+${examples}
+
+PROHIBIDO sonar a sistema o a panel: nada de "su pedido quedó vacío", "actualicé su pedido", "carrito", "ya no aplica", "proceso cancelado", "se ha agregado", "se ha eliminado", "operación". PROHIBIDO listar productos, cantidades por línea, precios o totales: eso lo pone el sistema. PROHIBIDO terminar con una pregunta. PROHIBIDO escribir marcadores como "[QR]" o "[Link de pago]": el sistema pone el QR o el link. Sin emojis.`,
+				},
+				{
+					role: 'user',
+					content:
+						`Mensaje del cliente: "${truncateText(ctx.userMessage, 400)}"\n` +
+						(ctx.lastBotMessage
+							? `Tu mensaje anterior: "${truncateText(ctx.lastBotMessage, 300)}"\n`
+							: '') +
+						(ctx.honorific ? `Cómo llamarlo: ${ctx.honorific}\n` : '') +
+						(ctx.changes.length ? `Lo que cambió:\n${ctx.changes.map(c => `- ${c}`).join('\n')}\n` : '') +
+						(ctx.issues.length ? `Lo que no se pudo como pidió:\n${ctx.issues.map(c => `- ${c}`).join('\n')}\n` : ''),
+				},
+			],
+			max_tokens: 120,
+			temperature: 0.8,
+		});
+		const text = response.choices[0]?.message?.content?.trim() ?? '';
+		if (!text) throw new Error('writeOrderChangeReply: empty reply');
+		// Aun con la regla, a veces agrega un marcador ("[QR con total actualizado]"):
+		// se quita la línea, porque el QR o el link reales van debajo.
+		return text
+			.replace(/^"|"$/g, '')
+			.split('\n')
+			.filter(line => !/^\s*\[[^\]]*\]\s*$/.test(line))
+			.join('\n')
+			.trim();
 	};
 }

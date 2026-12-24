@@ -22,6 +22,8 @@ import {
 	normalizeRagQuery,
 	throwAiUnavailable,
 	truncateText,
+	pickVariant,
+	receiptReminder,
 } from '../utils';
 import { MAX_PRODUCT_RESULTS } from '../constants';
 import { RagDocService, RagSearchResult } from '../../rag-docs/service';
@@ -61,6 +63,8 @@ import {
 	WeightedPresentationResult,
 	PRESENTATION_AMBIGUITY_MIN_GRAMS,
 	Measure,
+	statesQuantityBesidesSelection,
+	withoutMeasures,
 } from '../helpers/product-helpers';
 import { addToCart } from '../helpers/cart-helpers';
 
@@ -294,6 +298,11 @@ export type IntentContext = {
 	/** El cliente pregunta si existe una presentación de un tamaño ("¿no tienes de
 	 *  10 kg?"); no está pidiendo esa cantidad */
 	asksPresentation?: boolean;
+	/** Lo que el cambio al pedido de este turno no pudo hacer como se pidió, en
+	 *  datos para que el modelo lo redacte (stock insuficiente, no encontrado). Lo
+	 *  llenan edit_cart y multi_product_add; lo usa quien arma un mensaje propio en
+	 *  vez de la respuesta del modelo (el pago rehecho tras cambiar el pedido). */
+	editIssues?: string[];
 	/** Intención secundaria detectada en el mismo mensaje (multi-intent). El handler primario puede usarla para enriquecer la respuesta. */
 	secondaryIntent?: import('../openai.service').NLUIntent;
 	isFirstEverInteraction?: boolean;
@@ -307,6 +316,108 @@ type AddedEntry = {
 	product: ProductListEntry;
 	variant: ProductListEntry['variants'][0];
 	quantity: number;
+};
+
+/**
+ * Cuando en el mismo mensaje se agregó un producto y se pregunta por otro, la
+ * lista de opciones debe decir de qué producto es ("De cera de palma tenemos
+ * estas opciones:"); si no, se lee como más opciones de lo agregado. El modelo
+ * no lo respeta siempre ("Contamos con:"), así que la línea que abre la lista
+ * se fija aquí. La lista se ubica por los precios de las opciones, no por la
+ * primera línea numerada (el modelo puede numerar otra cosa antes). Si no la
+ * encuentra, no cambia nada.
+ */
+const withChoiceHeader = (
+	reply: string,
+	options: ProductListEntry[],
+	currency: string,
+	fallbackName: string,
+): string => {
+	const lines = reply.split('\n');
+	const isNumbered = (l: string) => /^\s*\d+[.)]\s/.test(l);
+	const prices = options
+		.map(o => o.variants[0]?.price)
+		.filter((p): p is string => !!p)
+		.map(p => formatPrice(p, currency));
+	let first = lines.findIndex(
+		l => isNumbered(l) && prices.some(p => l.includes(p)),
+	);
+	if (first < 0) return reply;
+	while (first > 0 && isNumbered(lines[first - 1])) first--;
+
+	const header = `De ${choiceSubject(options, fallbackName)} tenemos estas opciones:`;
+	let prev = first - 1;
+	while (prev >= 0 && !lines[prev].trim()) prev--;
+	if (prev >= 0 && lines[prev].trim().endsWith(':')) {
+		lines[prev] = header;
+	} else {
+		lines.splice(first, 0, header);
+	}
+	return lines.join('\n');
+};
+
+/**
+ * Cómo nombrar el producto de una pregunta de opciones: las palabras con que
+ * empiezan todos los nombres ("Cera de Palma para Moldes" y "Cera de Palma / de
+ * Vaso" → "cera de palma"). Sin nada en común, lo que escribió el cliente.
+ */
+const choiceSubject = (
+	options: ProductListEntry[],
+	fallback: string,
+): string => {
+	const words = options.map(o => o.name.split(/\s+/));
+	const common: string[] = [];
+	for (let i = 0; i < Math.min(...words.map(w => w.length)); i++) {
+		const w = words[0][i];
+		if (!words.every(ws => ws[i]?.toLowerCase() === w.toLowerCase())) break;
+		common.push(w);
+	}
+	while (
+		common.length &&
+		/^(de|del|para|con|y|la|el|\/|-|–)$/i.test(common[common.length - 1])
+	) {
+		common.pop();
+	}
+	const name = common.length ? common.join(' ') : fallback.trim();
+	// Las siglas (APF, BPF) se dejan en mayúscula
+	return name
+		.split(/\s+/)
+		.map(w => (/^[A-Z0-9]{2,}$/.test(w) ? w : w.toLowerCase()))
+		.join(' ');
+};
+
+/** Un cambio al pedido que no quedó como lo pidió, en datos para que lo redacte el modelo. */
+const changeIssue = (result: CartChangeResult): string[] => {
+	const ref = result.itemLabel ?? result.change.product ?? 'ese producto';
+	if (result.status === 'applied' && result.capped) {
+		return [`${ref}: pidió ${result.requestedQuantity ?? 'más'}, solo hay ${result.availableStock}; se le dejaron ${result.availableStock}`];
+	}
+	if (result.status === 'no_op' && result.availableStock !== undefined) {
+		return [`${ref}: agotado, no se pudo agregar`];
+	}
+	if (result.status === 'not_found') {
+		return [`"${result.change.product ?? 'ese producto'}": no está en el pedido, no se cambió nada de eso`];
+	}
+	if (result.status === 'needs_search') {
+		return [`"${result.change.product ?? 'ese producto'}": no se encontró en el catálogo`];
+	}
+	return [];
+};
+
+/** Qué cambió entre dos versiones del pedido, en datos ("Fragancia Avena 20 ml: 1 → 2"). */
+const describeCartDiff = (before: CartItem[], after: CartItem[]): string[] => {
+	const key = (i: CartItem) => i.productVariantId ?? i.productId;
+	const label = (i: CartItem) => (i.variantName ? `${i.productName} ${i.variantName}` : i.productName);
+	const out: string[] = [];
+	for (const a of after) {
+		const b = before.find(x => key(x) === key(a));
+		if (!b) out.push(`agregado: ${a.quantity}x ${label(a)}`);
+		else if (b.quantity !== a.quantity) out.push(`${label(a)}: ${b.quantity} → ${a.quantity}`);
+	}
+	for (const b of before) {
+		if (!after.some(a => key(a) === key(b))) out.push(`quitado: ${label(b)}`);
+	}
+	return out;
 };
 
 export class IntentHandlerService {
@@ -434,6 +545,8 @@ export class IntentHandlerService {
 			return this.handleIntentRequestQuote(ctx);
 		} else if (intent === 'purchase_intent') {
 			return this.handleIntentPurchaseIntent(ctx);
+		} else if (intent === 'cancel_order') {
+			return this.cancelOrder(ctx);
 		} else if (intent === 'order_complete') {
 			// "Solo eso" después de "¿le agrego algo más?": el NLU lo distingue de una
 			// despedida. Con carrito, despedirse dejaba al cliente sin cotización ni
@@ -2276,6 +2389,39 @@ export class IntentHandlerService {
 	};
 
 	/**
+	 * El cliente desiste del pedido ("ya no voy a llevar nada"), o quitó lo último
+	 * que tenía. Se vacía el pedido y se cierran el pago y la cotización abiertos,
+	 * y se le contesta como lo haría una persona (no como un aviso de sistema).
+	 * `cartBefore`: el pedido antes del cambio, cuando ya se vació en este turno.
+	 */
+	private cancelOrder = async (
+		ctx: IntentContext,
+		cartBefore?: CartItem[],
+	): Promise<string> => {
+		const { session } = ctx;
+		const dropped = cartBefore ?? (session.cart ?? []).map(i => ({ ...i }));
+		session.cart = [];
+		session.pendingPurchaseFlow = null;
+		session.pendingQuoteFlow = null;
+		session.pendingChoiceQty = null;
+		session.lastQuoteId = undefined;
+		session.lastQuoteSerial = undefined;
+		return this.openai
+			.writeOrderChangeReply({
+				userMessage: ctx.text,
+				changes: describeCartDiff(dropped, []),
+				issues: [],
+				emptied: true,
+				payment: 'qr',
+				honorific: session.customerHonorific,
+				lastBotMessage: session.lastBotMessage ?? undefined,
+			})
+			.catch(
+				() => 'Entendido, no hay problema. Si más adelante necesita algo, aquí estamos.',
+			);
+	};
+
+	/**
 	 * Mensaje de texto con un pago abierto (QR, link o Nequi ya enviados). Devuelve
 	 * null cuando el intent sigue su camino normal (pregunta, búsqueda, asesor…).
 	 * - Cambio de medio de pago (slot paymentMethod): se envía ese medio.
@@ -2297,7 +2443,7 @@ export class IntentHandlerService {
 			countryInfo?.currency ??
 			flow.currency ??
 			'COP';
-		const reminder = 'Cuando realice el pago, envíenos el comprobante. 📸';
+		const reminder = receiptReminder();
 
 		if (intent === 'purchase_intent') {
 			const method = ctx.aiPaymentMethod;
@@ -2310,8 +2456,10 @@ export class IntentHandlerService {
 				);
 				if (reply) return reply;
 			}
-			return `Puede pagar con los datos que le compartí (Ref: ${flow.paymentRef}). ${reminder}`;
+			return `Puede pagar con los datos que le pasé (Ref: ${flow.paymentRef}). ${reminder}`;
 		}
+
+		if (intent === 'cancel_order') return this.cancelOrder(ctx);
 
 		if (intent === 'edit_cart' || intent === 'multi_product_add') {
 			// En una compra desde cotización el carrito quedó vacío al cotizar: el
@@ -2320,6 +2468,7 @@ export class IntentHandlerService {
 				session.cart = flow.items.map(i => ({ ...i }));
 			}
 			const before = this.cartSignature(session.cart);
+			const cartBefore = (session.cart ?? []).map(i => ({ ...i }));
 			const editReply =
 				intent === 'edit_cart'
 					? await this.handleIntentEditCart(ctx)
@@ -2328,21 +2477,76 @@ export class IntentHandlerService {
 			// abierto hasta que responda.
 			if (this.cartSignature(session.cart) === before) return editReply;
 
-			const preferred =
-				flow.paymentMethod === 'BOLD' || flow.paymentMethod === 'PAYPHONE'
+			// Quitó todo: no hay nada que pagar. Se cierra el pago y se le dice.
+			if (!session.cart?.length) return this.cancelOrder(ctx, cartBefore);
+
+			// Los datos del cliente ya están confirmados: no se le vuelven a pedir.
+			// Se rehace el pago con el pedido nuevo, en el mismo medio que tenía
+			// (tarjeta o Nequi) o con un QR nuevo, y se le muestra lo que quedó.
+			const previousMethod = flow.paymentMethod;
+			flow.preferredPaymentMethod =
+				previousMethod === 'BOLD' || previousMethod === 'PAYPHONE'
 					? 'card'
-					: flow.paymentMethod === 'NEQUI'
+					: previousMethod === 'NEQUI'
 						? 'nequi'
 						: undefined;
-			session.pendingPurchaseFlow = null;
+			flow.items = session.cart.map(i => ({ ...i }));
+			flow.total = flow.items.reduce(
+				(sum, i) =>
+					sum + (i.unitPrice ? parseFloat(i.unitPrice) * i.quantity : 0),
+				0,
+			);
+			flow.currency = currency;
+			flow.paymentLink = undefined;
 			// La cotización ya no corresponde al pedido.
 			session.lastQuoteId = undefined;
 			session.lastQuoteSerial = undefined;
-			return this.handleIntentPurchaseIntent({
-				...ctx,
-				aiProductList: undefined,
-				aiSearchQuery: undefined,
-				aiPaymentMethod: preferred,
+
+			const lines = flow.items
+				.map(i => {
+					const name = i.variantName
+						? `${i.productName} ${i.variantName}`
+						: i.productName;
+					const sub = i.unitPrice
+						? ` = ${formatPrice(String(parseFloat(i.unitPrice) * i.quantity), currency)}`
+						: '';
+					return `- ${i.quantity}x ${name}${sub}`;
+				})
+				.join('\n');
+			// La frase la redacta el modelo con los datos de lo que cambió (y lo que
+			// no se pudo): con un texto fijo sonaba a aviso de un panel. El pedido, el
+			// total y el QR o el link los pone el código debajo.
+			const payment: 'qr' | 'card' | 'nequi' | 'transfer_data' =
+				flow.preferredPaymentMethod === 'card'
+					? 'card'
+					: flow.preferredPaymentMethod === 'nequi'
+						? 'nequi'
+						: isoCode === 'CO'
+							? 'qr'
+							: 'transfer_data';
+			const opening = await this.openai
+				.writeOrderChangeReply({
+					userMessage: ctx.text,
+					changes: describeCartDiff(cartBefore, session.cart),
+					issues: ctx.editIssues ?? [],
+					emptied: false,
+					payment,
+					honorific: session.customerHonorific,
+					lastBotMessage: session.lastBotMessage ?? undefined,
+				})
+				.catch(
+					() =>
+						'Listo, ya le hice el cambio. Le paso los datos de pago con el total nuevo; por favor use estos y no los anteriores.',
+				);
+			return this.flowsService.presentPayment({
+				flow,
+				session,
+				phoneNumber: ctx.phoneNumber,
+				botPhoneNumberId: ctx.botPhoneNumberId,
+				isoCode,
+				currency,
+				// En Ecuador los datos de transferencia ya traen el pedido: no se repite.
+				intro: payment === 'transfer_data' ? opening : `${opening}\n\n${lines}`,
 			});
 		}
 
@@ -2351,7 +2555,7 @@ export class IntentHandlerService {
 			intent === 'order_complete' ||
 			intent === 'unknown'
 		) {
-			return `Perfecto, quedo atenta. ${reminder}`;
+			return `${pickVariant(['Perfecto, quedo pendiente.', 'Listo.', 'Con gusto.'])} ${reminder}`;
 		}
 
 		if (intent === 'general_question' || intent === 'smalltalk') {
@@ -2739,6 +2943,7 @@ export class IntentHandlerService {
 		const editOutcomeNotes = reconciledResults.map(r =>
 			this.describeCartChangeResult(r),
 		);
+		ctx.editIssues = reconciledResults.flatMap(changeIssue);
 		console.log(
 			`[WhatsApp Agent] edit_cart results: ${JSON.stringify(editOutcomeNotes)}`,
 		);
@@ -2764,8 +2969,8 @@ export class IntentHandlerService {
 			})
 			.catch(() =>
 				appliedCount > 0
-					? 'Listo, actualicé su pedido. ¿Necesita algo más?'
-					: 'No pude aplicar ese cambio. ¿Me confirma qué desea modificar de su pedido?',
+					? 'Listo, ya le hice el cambio. ¿Le agrego algo más?'
+					: 'Disculpe, no me quedó claro el cambio. ¿Qué le modifico?',
 			);
 
 		if (session.pendingQuoteFlow?.step === 'awaiting_cart_confirmation') {
@@ -2848,7 +3053,13 @@ export class IntentHandlerService {
 					normalizedText,
 				);
 			}
-			return this.applyNewFromActiveList(session, change, currency, stockIds);
+			return this.applyNewFromActiveList(
+				session,
+				change,
+				currency,
+				stockIds,
+				normalizedText,
+			);
 		}
 
 		// ── set / increase / decrease / remove: resolver el ítem del carrito ──
@@ -3068,6 +3279,7 @@ export class IntentHandlerService {
 		change: CartChange,
 		currency: string,
 		stockIds: string[],
+		normalizedText: string,
 	): Promise<CartChangeResult> => {
 		if (!change.product) {
 			return { change, status: 'no_op', note: 'no se especificó el producto' };
@@ -3082,7 +3294,19 @@ export class IntentHandlerService {
 		}
 
 		const { product: productEntry, variant } = fromList;
-		const units = fromList.units * (change.quantity ?? 1);
+		let units = fromList.units * (change.quantity ?? 1);
+		// Eligió una de las opciones que se le mostraron al pedir una cantidad
+		// ("2 kg de cera de palma" → "la de vaso"): vale la cantidad de entonces.
+		// Se decide por el TEXTO del cliente, no por el NLU, que suele copiar el
+		// tamaño de la opción ("1 kg") como si fuera lo pedido. Si el cliente dice
+		// ahora una cantidad ("solo 1 kilo", "dame 1 de la de vaso"), gana esa.
+		if (session.pendingChoiceQty?.variantIds.includes(variant.variantId)) {
+			if (this.statesNewAmount(session, variant, normalizedText)) {
+				session.pendingChoiceQty = null;
+			} else {
+				units = this.takePendingChoiceQty(session, variant) ?? units;
+			}
+		}
 		// Revalidar stock EN VIVO: session.lastProductList persiste en Redis (2h) y su
 		// totalQty puede estar desactualizado o ser de otra bodega/país. Nunca agregar
 		// confiando solo en el stock cacheado de la lista.
@@ -3671,7 +3895,7 @@ export class IntentHandlerService {
 			return `Tenemos estas opciones:\n\n${lines.join('\n')}\n\n${ask}`;
 		};
 
-		return this.openai
+		const reply = await this.openai
 			.generateReply({
 				userMessage: ctx.text,
 				products: choice.options,
@@ -3684,6 +3908,9 @@ export class IntentHandlerService {
 				conversationHistory: session.conversationHistory,
 			})
 			.catch(fallback);
+		return notes.length > 0
+			? withChoiceHeader(reply, choice.options, currency, choice.hint)
+			: reply;
 	};
 
 	/**
@@ -3891,6 +4118,47 @@ export class IntentHandlerService {
 				...extra,
 			})
 			.catch(fallback);
+	};
+
+	/**
+	 * true si al elegir una de las opciones el cliente dijo también cuánto quiere.
+	 * Una medida cuenta como cantidad, salvo que sirva para elegir: coincide con
+	 * la opción elegida y las opciones tienen tamaños distintos ("la de 20 ml"
+	 * entre 100 g y 20 ml). Con opciones del mismo tamaño ("1 kg" y "1 kg"),
+	 * "solo 1 kilo" es la cantidad. Un número suelto también cuenta, salvo el
+	 * artículo ("una de vaso", no "solo una") y la referencia a la opción ("la 2").
+	 */
+	private statesNewAmount = (
+		session: UserSession,
+		variant: ProductListEntry['variants'][0],
+		normalizedText: string,
+	): boolean => {
+		const measure = detectRequestedMeasure(normalizedText);
+		if (measure) {
+			const offered = (session.lastProductList ?? [])
+				.flatMap(p => p.variants)
+				.filter(v =>
+					session.pendingChoiceQty?.variantIds.includes(v.variantId),
+				);
+			const sizes = new Set(
+				offered.map(v => variantAmountIn(v.name, measure.dimension)),
+			);
+			const selectsBySize =
+				variantAmountIn(variant.name, measure.dimension) === measure.base &&
+				sizes.size > 1;
+			if (!selectsBySize) return true;
+		}
+		const noMeasures = withoutMeasures(normalizedText);
+		// "solo una" sí es cantidad; "una de vaso" es el artículo
+		if (
+			/\b(solo|nomas|nada mas|apenas|unicamente)\s+(un|una|uno)\b/.test(
+				noMeasures,
+			)
+		) {
+			return true;
+		}
+		const rest = noMeasures.replace(/\b(un|una|uno)\b/g, ' ');
+		return statesQuantityBesidesSelection(rest, []);
 	};
 
 	/** La cantidad pedida antes de mostrar opciones, si lo elegido es una de ellas. Se usa una sola vez */
@@ -4518,6 +4786,9 @@ export class IntentHandlerService {
 		console.log(
 			`[WhatsApp Agent] multi_product_add: added=${result.added}, outOfStock=${result.outOfStock.join(',')}, presentationChoices=${result.presentationChoices.length}, bulkUnavailable=${result.bulkUnavailable.length}`,
 		);
+		ctx.editIssues = result.outOfStock.map(
+			name => `${name}: agotado, no se pudo agregar`,
+		);
 
 		// Presentación a granel (bloque/caja) pedida pero agotada aquí. En un solo mensaje
 		// (vía modelo, variado): confirma lo que SÍ quedó en el pedido y al final aclara el
@@ -4646,7 +4917,7 @@ export class IntentHandlerService {
 				return (
 					summary +
 					(ctx.awaitingNameAndCity
-						? '\n\nPor cierto, ¿me regala su nombre y desde qué ciudad nos escribe?'
+						? '\n\nPor cierto, ¿me regala por favor su nombre y desde qué ciudad nos escribe?'
 						: '\n\n¿Necesita algo más?')
 				);
 			});

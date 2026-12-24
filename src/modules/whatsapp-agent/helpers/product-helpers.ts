@@ -328,6 +328,16 @@ const MEASURE_UNIT =
 const MEASURE_AMOUNT = `(?:\\d+\\s*${MEASURE_UNIT}|(?:un|una|medio)\\s+(?:kilo|litro))`;
 const PACKAGE_FORM = '(?:bloque|caja|bulto|paca|bolsa|frasco|tarro|galon|garrafa)s?';
 
+/** El texto sin las medidas ("2 kg", "20 ml", "medio kilo"), para buscar en él
+ *  una cantidad suelta sin confundirla con el número de una medida. Espera el
+ *  texto ya normalizado */
+export function withoutMeasures(normalizedText: string): string {
+	return normalizedText.replace(
+		new RegExp(`\\b${MEASURE_AMOUNT}\\b`, 'g'),
+		' ',
+	);
+}
+
 // "de 10 kg", "la que viene en 10 kilos", "en 500 ml", "presentación de 1 litro"
 const PRESENTATION_CUE = new RegExp(
 	`\\bde\\s+${MEASURE_AMOUNT}\\b` +

@@ -340,3 +340,19 @@ export function nextOpeningPhrase(
 	}
 	return null;
 }
+
+/**
+ * Una de varias redacciones de un mismo mensaje fijo, al azar. Un texto que
+ * sale idéntico cada vez que pasa lo mismo se nota armado; con variantes suena
+ * más a una persona.
+ */
+export const pickVariant = (variants: readonly string[]): string =>
+	variants[Math.floor(Math.random() * variants.length)];
+
+/** Recordatorio de enviar el comprobante, tras los datos de pago o una respuesta. */
+export const receiptReminder = (): string =>
+	pickVariant([
+		'Cuando pague, por favor me envía el comprobante por aquí. 📸',
+		'Apenas pague, por favor me comparte el comprobante por este chat. 📸',
+		'Cuando haga el pago, me manda por favor el comprobante por aquí. 📸',
+	]);

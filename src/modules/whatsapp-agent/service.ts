@@ -43,6 +43,7 @@ import {
 	WebhookMessage,
 	WebhookStatus,
 	WebhookValue,
+	CartItem,
 } from './types';
 import {
 	isExplicitHumanRequest,
@@ -72,6 +73,24 @@ import {
 } from './agent-services/intent-handler.service';
 import { RagDocService } from '../rag-docs/service';
 import { RagDocModel } from '../rag-docs/model';
+
+/** Intenciones con que el cliente deja la pregunta de opciones y sigue con otra cosa. */
+const MOVES_ON_FROM_CHOICE = new Set([
+	'request_quote',
+	'purchase_intent',
+	'order_complete',
+	'cancel_order',
+	'general_question',
+	'human_handoff',
+	'farewell',
+	'greeting',
+	'smalltalk',
+]);
+
+const cartSignature = (cart: CartItem[] | undefined): string =>
+	JSON.stringify(
+		(cart ?? []).map(i => [i.productVariantId ?? i.productId, i.quantity]),
+	);
 
 export class WhatsAppAgentService {
 	// Buffer y cola se clavean por <phoneNumberId>:<teléfono>, igual que la
@@ -1515,6 +1534,12 @@ export class WhatsAppAgentService {
 			session.askedNameAndCity = true;
 		}
 
+		// La cantidad pedida antes de mostrar opciones solo vale para la respuesta a
+		// esa pregunta. Si en este turno el cliente siguió con otra cosa, se
+		// descarta abajo: si no, se sumaría a un pedido posterior del mismo producto.
+		const pendingChoiceAtStart = session.pendingChoiceQty ?? null;
+		const cartAtStart = cartSignature(session.cart);
+
 		let handlerReply: string;
 		try {
 			handlerReply = await this.intentHandlerService.handle(intent, ctx);
@@ -1528,6 +1553,14 @@ export class WhatsAppAgentService {
 				err,
 			);
 			return;
+		}
+		if (
+			pendingChoiceAtStart &&
+			session.pendingChoiceQty === pendingChoiceAtStart &&
+			(MOVES_ON_FROM_CHOICE.has(intent) ||
+				cartSignature(session.cart) !== cartAtStart)
+		) {
+			session.pendingChoiceQty = null;
 		}
 		// Misma honestidad que en la salida desde un flujo: si la tienda está
 		// cerrada, no prometemos atención inmediata.
