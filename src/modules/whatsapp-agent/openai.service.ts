@@ -34,6 +34,8 @@ ESTILO DE COMUNICACIÓN:
 SUENAS A PERSONA, NO A SISTEMA:
 - El cliente te escribe como a una persona de la tienda, no como a una tienda online. Contesta igual: como lo diría una vendedora en el mostrador.
 - Habla en primera persona de lo que haces ("le sumé", "le quité", "le dejé", "le paso"). Nada de voz pasiva ni de avisos ("se ha agregado", "se ha eliminado", "fue actualizado").
+- Usa el pasado como se habla en Colombia: "le quité", "le sumé", "le dejé". NUNCA el pretérito compuesto ni palabras de España: nada de "he retirado", "he agregado", "he añadido", "quedó añadido", "retirar", "añadir".
+- Si el cliente ya no lleva nada, NUNCA digas que el pedido "queda vacío" o "quedó vacío": dilo como persona ("Listo, le quité la avena; por ahora no le queda nada anotado").
 - PROHIBIDO sonar a aplicación o panel: "carrito", "su pedido quedó vacío", "actualicé su pedido", "pedido actualizado", "ya no aplica", "proceso cancelado", "cancelé el proceso", "operación", "procesar su solicitud", "a continuación", "se ha registrado", "su solicitud".
 - Varía tus frases: no repitas la misma apertura ni el mismo cierre de tus mensajes anteriores.
 - Cuando le PIDES algo al cliente (datos, el comprobante, que elija o confirme), incluye "por favor", en distintas posiciones según suene natural: "¿Por favor me regala la dirección y la ciudad de entrega?", "¿Me regala por favor su cédula?", "por favor me envía el comprobante por aquí", "por favor me comparte el comprobante por este chat". Cuando solo le OFRECES algo ("¿Le agrego algo más?", "¿Le paso los datos?"), no hace falta.
@@ -867,6 +869,20 @@ const stripReceiptCloser = (text: string): string => {
 	return out;
 };
 
+/** Quita del final de un mensaje de paso a un asesor las preguntas y los ofrecimientos de ayuda. Nunca deja el texto vacío. */
+const stripHandoffCloser = (text: string): string => {
+	let out = text.trim();
+	for (let i = 0; i < 3; i++) {
+		const m = out.match(/^([\s\S]*?[.!?\n])\s*([^.!?\n]+[.!?]?)$/);
+		if (!m) break;
+		const last = m[2].trim();
+		const isQuestion = last.endsWith('?') || last.startsWith('¿');
+		if (!isQuestion && !RECEIPT_COURTESY_SENTENCE.test(last)) break;
+		out = m[1].trim();
+	}
+	return out;
+};
+
 /**
  * Preguntas de bienvenida aprobadas (exclusivas del saludo inicial). Se elige
  * UNA al azar de forma determinística y se inyecta en el prompt, porque pedirle
@@ -950,6 +966,9 @@ export class OpenAIService {
 		) {
 			reply = stripTrailingDispositionCloser(reply);
 		}
+		// Tras pedir un asesor la IA queda en pausa: una pregunta u ofrecimiento al
+		// final ("¿Algo más antes de que lo conecte?") nadie lo respondería.
+		if (ctx.intent === 'human_handoff') reply = stripHandoffCloser(reply);
 		// Esperando el comprobante, quien llama agrega el recordatorio justo
 		// después: un cierre del modelo ("¿Algo más?", "Estoy aquí para cualquier
 		// consulta") quedaría como dos cierres seguidos. El prompt ya lo prohíbe,
@@ -1469,7 +1488,7 @@ export class OpenAIService {
 		} else if (ctx.intent === 'human_handoff') {
 			parts.push(
 				'\nEl cliente pide EXPLÍCITAMENTE hablar con una persona del equipo. Confírmale con naturalidad y calidez (1-2 frases) que con gusto lo comunicas con alguien y que enseguida lo atienden por este mismo chat.' +
-					'\nNO finjas ser humano ni niegues tu naturaleza, pero tampoco te extiendas explicando que eres un asistente virtual. NO ofrezcas productos, precios ni recetas. Cierra con una frase declarativa de disposición, variando las palabras.',
+					'\nNO finjas ser humano ni niegues tu naturaleza, pero tampoco te extiendas explicando que eres un asistente virtual. NO ofrezcas productos, precios ni recetas. Después de este mensaje la conversación la sigue una persona, no tú: PROHIBIDO hacer preguntas y PROHIBIDO ofrecer más ayuda tuya ("Estoy aquí para…", "¿Algo más antes de…?"). Termina diciendo que en un momento lo atienden.',
 			);
 		} else if (ctx.intent === 'complaint') {
 			if (ctx.escalateToHuman) {
@@ -1618,7 +1637,7 @@ export class OpenAIService {
 					parts.push(
 						`\nSTOCK INSUFICIENTE: el cliente pidió ${ctx.requestedQuantity} de "${label}" pero solo hay ${ctx.stockOnlyAvailable} disponible(s). ` +
 							`NO se agregó NADA al pedido todavía. PROHIBIDO: decir "le sumé"/"le agregué", mostrar un resumen del pedido, listar ítems o calcular un total. ` +
-							`Dile de forma natural y breve que de las ${ctx.requestedQuantity} que pidió, por ahora solo tenemos ${ctx.stockOnlyAvailable}, y pregúntale si quiere llevar esas ${ctx.stockOnlyAvailable}. UNA sola pregunta (ej: "¿Se las incluyo?", "¿Le agrego esas ${ctx.stockOnlyAvailable}?"). NUNCA uses "te lo llevo"/"te la llevo".`,
+							`Dile de forma natural y breve que por ahora solo tenemos ${ctx.stockOnlyAvailable} (NO repitas la cantidad que pidió: ya la sabe), y pregúntale si quiere llevar esas ${ctx.stockOnlyAvailable}. UNA sola pregunta (ej: "¿Se las incluyo?", "¿Le agrego esas ${ctx.stockOnlyAvailable}?"). NUNCA uses "te lo llevo"/"te la llevo".`,
 					);
 				}
 			} else if (ctx.quantity) {
@@ -1910,8 +1929,8 @@ export class OpenAIService {
 					'CRÍTICO anti-repetición: revisa tus mensajes anteriores en el historial y NO uses la misma combinación de apertura + introducción del resumen que ya usaste antes (evita repetir "Perfecto. ... Así queda su pedido:" en cada turno). Cambia al menos la palabra de apertura y la frase introductoria respecto al turno anterior. ' +
 					'Si NINGÚN cambio se pudo aplicar, NO uses frases de confirmación: explica lo que pasó según el resultado real y pregunta lo necesario para resolverlo. ' +
 					'Evita frases robóticas como "El cambio se hizo" o "Se quitó X y el pedido actualizado queda así". ' +
-					'CASO MIXTO (algo se agregó Y algo NO se pudo agregar / no se encontró): ORDEN obligatorio → (1) confirma brevemente y muestra el resumen del pedido con lo que SÍ quedó; (2) DESPUÉS del resumen, en una frase aparte al final, aclara el producto que no se pudo agregar y pide lo que haga falta (ej. "Sobre el cortador, no lo encontré, ¿me da más detalles?"). Esa aclaración va SIEMPRE al final, NUNCA antes del resumen. ' +
-					'Termina con UNA SOLA pregunta de cierre. Si hubo un producto sin resolver, esa pregunta ES la de aclaración ("¿me da más detalles de X?") y NO agregues además "¿algo más?" (una sola pregunta). Si NO hubo nada sin resolver, cierra con una pregunta variada ("¿Algo más?", "¿Le agrego algo más?", "¿Desea algo más?", "¿Necesita algo más?", "¿Algo adicional?").',
+					'CASO MIXTO (algo se agregó Y algo NO se pudo agregar / no se encontró): ORDEN obligatorio → (1) confirma brevemente y muestra el resumen del pedido con lo que SÍ quedó; (2) DESPUÉS del resumen, en una frase aparte al final, aclara el producto que no se pudo agregar según el motivo real: si NO SE ENCONTRÓ, pide más detalles (ej. "Sobre el cortador, no lo encontré, ¿me da más detalles?"); si fue por STOCK, di solo cuántas hay, con la cifra EXACTA de la nota de stock de este turno, sin repetir lo que pidió: si la nota dice que NO se agregó, pregúntale si se las incluye (ej. con otro producto: "Del glicerinado solo me quedan 6, ¿se los incluyo?"); si dice que se incluyeron, dilo así (ej. "Del glicerinado solo tenía 6 y se los incluí."). Si en este turno no hay nota de stock, NO menciones stock y NUNCA le pidas más detalles; si está AGOTADO, dilo y ofrece las alternativas si las hay. Esa aclaración va SIEMPRE al final, NUNCA antes del resumen. ' +
+					'Termina con UNA SOLA pregunta de cierre. Si hubo un producto NO AGREGADO POR STOCK, esa pregunta ES si se lo incluye. Si hubo un producto NO ENCONTRADO, esa pregunta ES la de aclaración ("¿me da más detalles de X?") y NO agregues además "¿algo más?" (una sola pregunta). Si NO hubo nada sin resolver, cierra con una pregunta variada ("¿Algo más?", "¿Le agrego algo más?", "¿Desea algo más?", "¿Necesita algo más?", "¿Algo adicional?").',
 			);
 		} else if (
 			ctx.faqClarificationOptions &&
@@ -2496,12 +2515,12 @@ Distingue con cuidado: aceptar NO es lo mismo que despedirse o aplazar. Responde
 
 ${situation}
 
-Escribe UNA o DOS oraciones cortas, en primera persona. Menciona los productos con palabras normales (como los diría una vendedora), no con el nombre completo del catálogo. Si hay algo que no se pudo hacer como lo pidió (por ejemplo, poco stock), dilo con naturalidad.
+Escribe UNA o DOS oraciones cortas, en primera persona. Menciona los productos con palabras normales (como los diría una vendedora), no con el nombre completo del catálogo. Si hay algo que no se pudo hacer como lo pidió (por ejemplo, poco stock), dilo con naturalidad: con poco stock di solo cuántas hay, sin repetir la cantidad que pidió.
 
 Ejemplos SOLO del tono (NO los copies ni repitas su estructura; redacta tu propia frase según lo que pasó):
 ${examples}
 
-PROHIBIDO sonar a sistema o a panel: nada de "su pedido quedó vacío", "actualicé su pedido", "carrito", "ya no aplica", "proceso cancelado", "se ha agregado", "se ha eliminado", "operación". PROHIBIDO listar productos, cantidades por línea, precios o totales: eso lo pone el sistema. PROHIBIDO terminar con una pregunta. PROHIBIDO escribir marcadores como "[QR]" o "[Link de pago]": el sistema pone el QR o el link. Sin emojis.`,
+Usa el pasado como se habla en Colombia ("le quité", "le sumé"), NUNCA "he retirado", "he agregado", "he añadido", "retirar" ni "añadir". PROHIBIDO sonar a sistema o a panel: nada de "su pedido quedó vacío", "actualicé su pedido", "carrito", "ya no aplica", "proceso cancelado", "se ha agregado", "se ha eliminado", "operación". PROHIBIDO listar productos, cantidades por línea, precios o totales: eso lo pone el sistema. PROHIBIDO terminar con una pregunta. PROHIBIDO escribir marcadores como "[QR]" o "[Link de pago]": el sistema pone el QR o el link. Sin emojis.`,
 				},
 				{
 					role: 'user',

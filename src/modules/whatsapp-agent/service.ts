@@ -1539,6 +1539,10 @@ export class WhatsAppAgentService {
 		// descarta abajo: si no, se sumaría a un pedido posterior del mismo producto.
 		const pendingChoiceAtStart = session.pendingChoiceQty ?? null;
 		const cartAtStart = cartSignature(session.cart);
+		// Igual con la cantidad ofrecida por poco stock ("solo me quedan 16, ¿se
+		// las incluyo?"): si no la tomó en este turno, un "sí" posterior a otra
+		// cosa no debe agregar esas unidades.
+		const pendingStockAtStart = session.pendingStockConfirmQty;
 
 		let handlerReply: string;
 		try {
@@ -1561,6 +1565,14 @@ export class WhatsAppAgentService {
 				cartSignature(session.cart) !== cartAtStart)
 		) {
 			session.pendingChoiceQty = null;
+		}
+		if (
+			pendingStockAtStart !== undefined &&
+			session.pendingStockConfirmQty === pendingStockAtStart &&
+			(MOVES_ON_FROM_CHOICE.has(intent) ||
+				cartSignature(session.cart) !== cartAtStart)
+		) {
+			session.pendingStockConfirmQty = undefined;
 		}
 		// Misma honestidad que en la salida desde un flujo: si la tienda está
 		// cerrada, no prometemos atención inmediata.

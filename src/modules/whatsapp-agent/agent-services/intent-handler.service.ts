@@ -303,6 +303,8 @@ export type IntentContext = {
 	 *  llenan edit_cart y multi_product_add; lo usa quien arma un mensaje propio en
 	 *  vez de la respuesta del modelo (el pago rehecho tras cambiar el pedido). */
 	editIssues?: string[];
+	/** El cliente acaba de responder a "solo me quedan N, ¿se las incluyo?". */
+	answeredStockOffer?: boolean;
 	/** Intención secundaria detectada en el mismo mensaje (multi-intent). El handler primario puede usarla para enriquecer la respuesta. */
 	secondaryIntent?: import('../openai.service').NLUIntent;
 	isFirstEverInteraction?: boolean;
@@ -386,11 +388,33 @@ const choiceSubject = (
 		.join(' ');
 };
 
+/**
+ * Quita del mensaje las líneas que vuelven a ofrecer lo disponible ("solo me
+ * quedan 16, ¿se las incluyo?") cuando el cliente ya respondió a esa oferta: el
+ * modelo a veces la repite al verla en el historial. Nunca toca el resumen.
+ */
+const withoutStockOffer = (reply: string): string => {
+	if (!reply) return reply;
+	const kept = reply.split('\n').filter(line => {
+		const t = line.trim();
+		if (!t || /^(-|\d+[.)])\s/.test(t) || /^total\b/i.test(t)) return true;
+		return !/\b(stock|disponibles?|solo (me )?(quedan|queda|tengo|tenia|hay))\b/.test(
+			normalizeText(t),
+		);
+	});
+	return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+};
+
 /** Un cambio al pedido que no quedó como lo pidió, en datos para que lo redacte el modelo. */
 const changeIssue = (result: CartChangeResult): string[] => {
 	const ref = result.itemLabel ?? result.change.product ?? 'ese producto';
 	if (result.status === 'applied' && result.capped) {
 		return [`${ref}: pidió ${result.requestedQuantity ?? 'más'}, solo hay ${result.availableStock}; se le dejaron ${result.availableStock}`];
+	}
+	if (result.stockShortage) {
+		const ss = result.stockShortage;
+		const label = [ss.product.name, ss.variant.name].filter(Boolean).join(' ');
+		return [`${label}: pidió ${ss.requested}, solo hay ${ss.available}; no se agregó`];
 	}
 	if (result.status === 'no_op' && result.availableStock !== undefined) {
 		return [`${ref}: agotado, no se pudo agregar`];
@@ -511,10 +535,13 @@ export class IntentHandlerService {
 			// pendiente (elegir presentación), primero hay que responderla. El
 			// resumen de la cotización ya muestra el carrito actualizado.
 			const before = this.cartSignature(ctx.session.cart);
-			const editReply =
+			const rawEditReply =
 				intent === 'edit_cart'
 					? await this.handleIntentEditCart(ctx)
 					: await this.handleIntentMultiProductAdd(ctx);
+			const editReply = ctx.answeredStockOffer
+				? withoutStockOffer(rawEditReply)
+				: rawEditReply;
 			const cartChanged = this.cartSignature(ctx.session.cart) !== before;
 			const canContinue =
 				cartChanged &&
@@ -1562,8 +1589,13 @@ export class IntentHandlerService {
 				: undefined;
 			const pendingQty = session.pendingStockConfirmQty;
 			if (pendingQty !== undefined) session.pendingStockConfirmQty = undefined;
+			// "Sí" a "solo me quedan 16, ¿se las incluyo?": si no dice otra cifra, son
+			// las ofrecidas, aunque el NLU haya puesto una cantidad por defecto.
 			const effectiveQtyAff =
-				aiQuantity ?? bareNumberQtyAff ?? inlineQty ?? impliedQty ?? pendingQty;
+				pendingQty !== undefined &&
+				!statesQuantityBesidesSelection(normalizedText, [])
+					? pendingQty
+					: (aiQuantity ?? bareNumberQtyAff ?? inlineQty ?? impliedQty ?? pendingQty);
 			const variantForStock =
 				sessionVariantAff ??
 				(affirmationProduct.variants.length === 1
@@ -1597,7 +1629,7 @@ export class IntentHandlerService {
 					})
 					.catch(
 						() =>
-							`De las ${effectiveQtyAff} que pidió, por ahora solo tenemos ${availableStock}. ¿Le incluyo esas ${availableStock}?`,
+							`Por ahora solo tenemos ${availableStock}. ¿Le incluyo esas ${availableStock}?`,
 					);
 			}
 
@@ -2469,10 +2501,13 @@ export class IntentHandlerService {
 			}
 			const before = this.cartSignature(session.cart);
 			const cartBefore = (session.cart ?? []).map(i => ({ ...i }));
-			const editReply =
+			const rawEditReply =
 				intent === 'edit_cart'
 					? await this.handleIntentEditCart(ctx)
 					: await this.handleIntentMultiProductAdd(ctx);
+			const editReply = ctx.answeredStockOffer
+				? withoutStockOffer(rawEditReply)
+				: rawEditReply;
 			// Sin cambio (quedó una pregunta, como elegir presentación): el pago sigue
 			// abierto hasta que responda.
 			if (this.cartSignature(session.cart) === before) return editReply;
@@ -2713,6 +2748,41 @@ export class IntentHandlerService {
 				.catch(() => '¿Qué desea cambiar de su pedido?');
 		}
 
+		// Respuesta a "solo me quedan 16, ¿se las incluyo?" que el NLU leyó como
+		// agregar el producto: sin un número en el mensaje, la cantidad es la que se
+		// ofreció, no la que adivinó el NLU (con "sí, déjeme esas" llegó a poner 1).
+		// Si dice otra cifra ("sí, pero solo 10") vale esa. Y como ese producto no
+		// está en el pedido, un "cambiar cantidad" del NLU se trata como agregarlo:
+		// si no, la búsqueda por nombre caía en otro ítem parecido (otra fragancia).
+		let answeredStockOffer = false;
+		const pendingStock = session.pendingStockConfirmQty;
+		const offered = aiChanges.length === 1 ? aiChanges[0] : undefined;
+		const offeredInCart =
+			!!session.selectedProduct &&
+			(session.cart ?? []).some(i => i.productName === session.selectedProduct);
+		if (
+			pendingStock !== undefined &&
+			session.selectedProduct &&
+			offered?.product &&
+			(offered.action === 'new' ||
+				((offered.action === 'set' || offered.action === 'increase') &&
+					!offeredInCart)) &&
+			matchesRequestedProduct(offered.product, session.selectedProduct)
+		) {
+			const statedQty = statesQuantityBesidesSelection(ctx.normalizedText, []);
+			aiChanges[0] = {
+				...offered,
+				action: 'new',
+				cartIndex: undefined,
+				quantity: statedQty ? (offered.quantity ?? pendingStock) : pendingStock,
+				weightText: statedQty ? offered.weightText : undefined,
+				variant: session.selectedVariantName ?? offered.variant,
+			};
+			session.pendingStockConfirmQty = undefined;
+			answeredStockOffer = true;
+			ctx.answeredStockOffer = true;
+		}
+
 		// Snapshot de cantidades ANTES de aplicar, para poder revertir cambios de
 		// arrastre (ítems que el NLU tocó pero el mensaje actual no menciona).
 		const cartSnapshot = (session.cart ?? []).map(i => ({
@@ -2756,6 +2826,7 @@ export class IntentHandlerService {
 							session,
 							currency,
 							countryInfo,
+							ctx.normalizedText,
 						);
 					}
 				} else if (result.variantSwitch) {
@@ -2771,6 +2842,7 @@ export class IntentHandlerService {
 						session,
 						currency,
 						countryInfo,
+						ctx.normalizedText,
 					);
 				}
 			} catch (err) {
@@ -2782,7 +2854,44 @@ export class IntentHandlerService {
 
 		// Pidió MÁS de lo disponible: NO se agregó; informar y preguntar si quiere lo que
 		// hay (un "sí" lo agrega vía pendingStockConfirmQty). Solo si fue el único cambio.
+		// Ya respondió a "solo me quedan 16, ¿se las incluyo?": que el modelo no
+		// vuelva a ofrecerlas por lo que ve en el historial.
+		if (answeredStockOffer && results[0]?.status === 'applied') {
+			const done = `el cliente decidió llevar ${aiChanges[0].quantity}: respondió a tu pregunta anterior y no queda nada pendiente. Confirma solo lo que le sumaste; NO digas cuántas había ni cuántas quedan, y NO vuelvas a preguntar si se las incluye`;
+			results[0].note = results[0].note ? `${results[0].note}; ${done}` : done;
+		}
 		const ssResult = results.find(r => r.stockShortage);
+		// Con otros cambios en el mismo mensaje no se puede preguntar "¿le dejo
+		// esas?" por uno solo (el "sí" siguiente no se ataría a ese producto): se le
+		// deja lo disponible y se le avisa, igual que al agregar varios productos.
+		const shortageCount = results.filter(r => r.stockShortage).length;
+		if (results.length > 1 && shortageCount === 1) {
+			// Uno solo corto de stock: los demás cambios se aplican y por ese se
+			// pregunta al final; el "sí" lo agrega vía pendingStockConfirmQty.
+			const ss = results.find(r => r.stockShortage)!.stockShortage!;
+			session.selectedProduct = ss.product.name;
+			session.selectedVariantName = ss.variant.name;
+			session.lastProductList = [{ ...ss.product, variants: [ss.variant] }];
+			session.pendingStockConfirmQty = ss.available;
+		} else if (results.length > 1) {
+			for (const r of results) {
+				const ss = r.stockShortage;
+				if (!ss) continue;
+				const prior = (session.cart ?? []).find(
+					i => i.productVariantId === ss.variant.variantId,
+				)?.quantity;
+				addToCart(session, ss.product, ss.available, currency, ss.variant);
+				r.status = 'applied';
+				r.oldQuantity = prior;
+				r.newQuantity = (session.cart ?? []).find(
+					i => i.productVariantId === ss.variant.variantId,
+				)?.quantity;
+				r.requestedQuantity = ss.requested;
+				r.availableStock = ss.available;
+				r.itemLabel = [ss.product.name, ss.variant.name].filter(Boolean).join(' ');
+				r.stockShortage = undefined;
+			}
+		}
 		if (results.length === 1 && ssResult?.stockShortage) {
 			const ss = ssResult.stockShortage;
 			session.selectedProduct = ss.product.name;
@@ -2802,7 +2911,7 @@ export class IntentHandlerService {
 				})
 				.catch(
 					() =>
-						`De ${ss.product.name} pidió ${ss.requested}, pero por ahora solo tenemos ${ss.available}. ¿Le incluyo esas ${ss.available}?`,
+						`De ${ss.product.name} por ahora solo tenemos ${ss.available}. ¿Le incluyo esas ${ss.available}?`,
 				);
 		}
 
@@ -3416,6 +3525,7 @@ export class IntentHandlerService {
 		session: UserSession,
 		currency: string,
 		countryInfo: CountryContext | null,
+		normalizedText?: string,
 	): Promise<void> => {
 		const change = result.change;
 		if (!change.product) {
@@ -3437,6 +3547,7 @@ export class IntentHandlerService {
 			currency,
 			countryInfo,
 			'purchase',
+			normalizedText,
 		);
 		// Validar que lo agregado ES lo que pidió el cliente; si la búsqueda
 		// devolvió un producto distinto (misma familia, otra variedad), revertir.
@@ -3682,7 +3793,7 @@ export class IntentHandlerService {
 				note += `. Es exactamente lo que pidió (${change.weightText}), ya resuelto: no hay nada pendiente`;
 			}
 			if (result.capped) {
-				note += `. STOCK INSUFICIENTE: pidió ${result.requestedQuantity ?? 'más'}, solo hay ${result.availableStock} — informa esto al cliente`;
+				note += `. STOCK INSUFICIENTE: pidió ${result.requestedQuantity ?? 'más'}, solo hay ${result.availableStock} y se le dejaron ${result.availableStock}. Díselo en UNA frase corta y natural (ej. "De esa solo tenía ${result.availableStock} y se las incluí"). NO repitas la cantidad que pidió (ya la sabe) y NO le pidas más detalles`;
 			}
 			return note;
 		}
@@ -3691,6 +3802,11 @@ export class IntentHandlerService {
 		}
 		if (status === 'needs_search') {
 			return `NO ENCONTRADO: "${change.product ?? 'ese producto'}" — no digas que lo agregaste; informa al cliente y pídele más detalle del producto`;
+		}
+		if (result.stockShortage) {
+			const ss = result.stockShortage;
+			const label = [ss.product.name, ss.variant.name].filter(Boolean).join(' ');
+			return `NO AGREGADO POR STOCK: ${label} — solo hay ${ss.available}. La pregunta de cierre ES si se las incluye (ej. "De la lavanda solo me quedan ${ss.available}, ¿se las incluyo?"). NO repitas la cantidad que pidió (ya la sabe), NO digas que no hay stock y NO le pidas más detalles`;
 		}
 		// no_op
 		return `NO APLICADO: ${ref}${result.note ? ` — ${result.note}` : ''} — no digas que lo actualizaste; explica el motivo al cliente`;
@@ -3778,10 +3894,12 @@ export class IntentHandlerService {
 		if (requested === null || requested.base <= 0) {
 			return { error: `no se entendió la cantidad "${weightText}"` };
 		}
-		const itemAmount = variantAmountIn(
-			item.variantName ?? '',
-			requested.dimension,
-		);
+		// El pedido rehecho desde una cotización puede traer el tamaño dentro del
+		// nombre ("Parafina … – 1 kg") y no en variantName: sin este respaldo,
+		// "súmele otro kilo" se rechazaba como si no se vendiera por peso.
+		const itemAmount =
+			variantAmountIn(item.variantName ?? '', requested.dimension) ??
+			variantAmountIn(cartItemLabel(item), requested.dimension);
 		if (itemAmount === null || itemAmount <= 0) {
 			const soldBy = requested.dimension === 'mass' ? 'peso' : 'volumen';
 			return {
@@ -4461,7 +4579,7 @@ export class IntentHandlerService {
 				? ` = ${formatPrice(String(Number(chosen.unitPrice) * cappedUnits), currency)}`
 				: '') +
 			(stockExceeded
-				? `. STOCK: pidió ${chosen.units}, solo había ${cappedUnits} — menciónalo`
+				? `. STOCK: solo había ${cappedUnits} y esas le dejaste — menciónalo sin repetir la cantidad que pidió`
 				: '');
 		return this.openai
 			.generateReply({
@@ -4541,6 +4659,7 @@ export class IntentHandlerService {
 					currency,
 					countryInfo,
 					'quote',
+					ctx.normalizedText,
 				);
 			outOfStockFromList = listResult.outOfStock;
 			outOfStockDetailsFromList = listResult.outOfStockDetails;
@@ -4741,6 +4860,10 @@ export class IntentHandlerService {
 		ctx: IntentContext,
 	): Promise<string> => {
 		const { session, phoneNumber, countryInfo, aiProductList, aiChanges } = ctx;
+		// Para decirle al modelo solo lo que cambió en ESTE mensaje: si recibe todo
+		// el pedido como agregado, confirma de nuevo lo que ya estaba ("le sumé otra
+		// fragancia de avena" cuando el cliente solo pidió parafina).
+		const cartSnapshot = (session.cart ?? []).map(i => ({ ...i }));
 
 		// El NLU es inconsistente con el formato de multi_product_add: a veces pone los
 		// productos en `productList`, y otras en `changes` (formato edit_cart) con
@@ -4782,10 +4905,67 @@ export class IntentHandlerService {
 			currency,
 			countryInfo,
 			'purchase',
+			ctx.normalizedText,
+			true,
 		);
 		console.log(
-			`[WhatsApp Agent] multi_product_add: added=${result.added}, outOfStock=${result.outOfStock.join(',')}, presentationChoices=${result.presentationChoices.length}, bulkUnavailable=${result.bulkUnavailable.length}`,
+			`[WhatsApp Agent] multi_product_add: added=${result.added}, outOfStock=${result.outOfStock.join(',')}, presentationChoices=${result.presentationChoices.length}, bulkUnavailable=${result.bulkUnavailable.length}, stockShortages=${result.stockShortages.length}`,
 		);
+		// Poco stock de un producto: no se le agrega lo que hay sin preguntar (quien
+		// pide 20 puede necesitar justo 20). Solo se pregunta por UNO: si hay varios,
+		// o si este turno ya termina en otra pregunta (presentación, opciones), un "sí"
+		// no se sabría a qué responde; ahí se agrega lo disponible y se avisa.
+		let stockQuestion: (typeof result.stockShortages)[0] | undefined;
+		const endsInOtherQuestion =
+			result.bulkUnavailable.length > 0 ||
+			result.presentationChoices.length > 0 ||
+			result.productChoices.length > 0;
+		if (result.stockShortages.length === 1 && !endsInOtherQuestion) {
+			stockQuestion = result.stockShortages[0];
+			session.selectedProduct = stockQuestion.product.name;
+			session.selectedVariantName = stockQuestion.variant.name;
+			session.lastProductList = [
+				{ ...stockQuestion.product, variants: [stockQuestion.variant] },
+			];
+			session.pendingStockConfirmQty = stockQuestion.available;
+		} else {
+			for (const ss of result.stockShortages) {
+				addToCart(session, ss.product, ss.available, currency, ss.variant);
+				result.added++;
+				result.outOfStockDetails.push({
+					name: [ss.product.name, ss.variant.name].filter(Boolean).join(' '),
+					currentStock: ss.available,
+					requested: ss.requested,
+					alternatives: [],
+				});
+			}
+		}
+		const addedThisTurn = (session.cart ?? []).some(item => {
+			const key = item.productVariantId ?? item.productId;
+			const before = cartSnapshot.find(
+				b => (b.productVariantId ?? b.productId) === key,
+			);
+			return !before || before.quantity !== item.quantity;
+		});
+		// Solo pidió el producto corto de stock: misma pregunta que cuando lo pide solo
+		if (stockQuestion && !addedThisTurn && result.outOfStock.length === 0) {
+			const ss = stockQuestion;
+			await saveSession(ctx.botPhoneNumberId, phoneNumber, session);
+			return this.openai
+				.generateReply({
+					userMessage: ctx.text,
+					selectedProduct: { ...ss.product, variants: [ss.variant] },
+					requestedQuantity: ss.requested,
+					stockOnlyAvailable: ss.available,
+					isFirstInteraction: ctx.isFirstInteraction,
+					knownCustomerName: ctx.knownCustomerName,
+					conversationHistory: session.conversationHistory,
+				})
+				.catch(
+					() =>
+						`De ${ss.product.name} por ahora solo tenemos ${ss.available}. ¿Le incluyo esas ${ss.available}?`,
+				);
+		}
 		ctx.editIssues = result.outOfStock.map(
 			name => `${name}: agotado, no se pudo agregar`,
 		);
@@ -4873,14 +5053,22 @@ export class IntentHandlerService {
 		// de sin-stock. Se responde por el mismo formato edit_cart (saludo de primer mensaje,
 		// resumen con lista + total, cierre variado / nombre+ciudad) para ser consistentes
 		// con el resto de flujos de "agregar".
-		const editOutcomeNotes: string[] = session.cart.map(item => {
+		const editOutcomeNotes: string[] = session.cart.flatMap(item => {
 			const name = item.variantName
 				? `${item.productName} ${item.variantName}`
 				: item.productName;
+			const key = item.productVariantId ?? item.productId;
+			const before = cartSnapshot.find(
+				b => (b.productVariantId ?? b.productId) === key,
+			);
+			if (before && before.quantity === item.quantity) return [];
+			if (before) {
+				return [`CANTIDAD de ${name}: ${before.quantity} → ${item.quantity}`];
+			}
 			const total = item.unitPrice
 				? ` = ${formatPrice(String(Number(item.unitPrice) * item.quantity), item.currency)}`
 				: '';
-			return `AGREGADO: ${item.quantity}x ${name}${total}`;
+			return [`AGREGADO: ${item.quantity}x ${name}${total}`];
 		});
 		if (result.outOfStockDetails.length > 0) {
 			for (const p of result.outOfStockDetails) {
@@ -4894,10 +5082,18 @@ export class IntentHandlerService {
 					);
 				} else {
 					editOutcomeNotes.push(
-						`STOCK INSUFICIENTE: solo hay ${p.currentStock} de ${p.name} — infórmalo`,
+						`STOCK INSUFICIENTE de ${p.name}: pidió ${p.requested ?? 'más'}, solo había ${p.currentStock} y se le incluyeron ${p.currentStock}. Díselo en UNA frase corta y natural (ej. "De esa solo tenía ${p.currentStock} y se las incluí"). NO repitas la cantidad que pidió (ya la sabe) y NO le pidas más detalles`,
 					);
 				}
 			}
+		}
+		if (stockQuestion) {
+			const label = [stockQuestion.product.name, stockQuestion.variant.name]
+				.filter(Boolean)
+				.join(' ');
+			editOutcomeNotes.push(
+				`NO AGREGADO POR STOCK: ${label} — solo hay ${stockQuestion.available}. La pregunta de cierre ES si se las incluye (ej. "De la lavanda solo me quedan ${stockQuestion.available}, ¿se las incluyo?"). NO repitas la cantidad que pidió, NO digas que no hay stock y NO le pidas más detalles`,
+			);
 		}
 		await saveSession(ctx.botPhoneNumberId, phoneNumber, session);
 		return this.openai

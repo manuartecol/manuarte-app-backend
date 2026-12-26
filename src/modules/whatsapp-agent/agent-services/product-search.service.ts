@@ -35,6 +35,7 @@ import {
 	formatMeasureAmount,
 	Measure,
 	PRESENTATION_AMBIGUITY_MIN_GRAMS,
+	withoutMeasures,
 } from '../helpers/product-helpers';
 import { addToCart } from '../helpers/cart-helpers';
 
@@ -322,12 +323,18 @@ export class ProductSearchService {
 			isoCode: string;
 		} | null,
 		mode: 'quote' | 'purchase' = 'purchase',
+		/** Texto normalizado del cliente, para saber si dijo las unidades aparte de la medida. */
+		customerText?: string,
+		/** Si hay menos stock que lo pedido, no agregar lo disponible: el caller pregunta. */
+		askOnShortage = false,
 	): Promise<{
 		added: number;
 		outOfStock: string[];
 		outOfStockDetails: Array<{
 			name: string;
 			currentStock: number;
+			/** Cuántas unidades pidió, cuando se agregó menos por falta de stock. */
+			requested?: number;
 			alternatives: Array<{ name: string; stock: number }>;
 		}>;
 		/** Ítems cuyo peso es ambiguo entre kilos sueltos y bloque/caja: el caller debe preguntar. */
@@ -345,12 +352,21 @@ export class ProductSearchService {
 		}>;
 		/** Ítems con varios productos o presentaciones posibles: el caller pregunta cuál. */
 		productChoices: ProductChoice[];
+		/** Con askOnShortage: ítems con stock menor a lo pedido, que NO se agregaron. */
+		stockShortages: Array<{
+			product: ProductListEntry;
+			variant: ProductListEntry['variants'][0];
+			requested: number;
+			available: number;
+		}>;
 	}> => {
 		let added = 0;
 		const outOfStock: string[] = [];
 		const outOfStockDetails: Array<{
 			name: string;
 			currentStock: number;
+			/** Cuántas unidades pidió, cuando se agregó menos por falta de stock. */
+			requested?: number;
 			alternatives: Array<{ name: string; stock: number }>;
 		}> = [];
 		const presentationChoices: Array<{
@@ -366,12 +382,31 @@ export class ProductSearchService {
 		}> = [];
 		const productChoices: ProductChoice[] = [];
 		const choiceFrom = this.buildProductChoice;
+		const stockShortages: Array<{
+			product: ProductListEntry;
+			variant: ProductListEntry['variants'][0];
+			requested: number;
+			available: number;
+		}> = [];
+		// "20 fragancias de 20 ml": la medida es el tamaño de cada frasco y el 20 de
+		// adelante son las unidades. Sin esto, la medida se tomaba como el total
+		// pedido (20 ml = 1 frasco). Solo cuenta si el número aparece en el texto
+		// FUERA de la medida, para no multiplicar "4 kilos" (el NLU repite el 4 en
+		// quantity) ni convertir "500 gramos" en 500 unidades.
+		const statedText = customerText ? withoutMeasures(customerText) : '';
+		const unitsFromMeasure = (measureUnits: number, qty: number): number =>
+			measureUnits === 1 &&
+			qty > 1 &&
+			new RegExp(`(^|\\D)${qty}(\\D|$)`).test(statedText)
+				? qty
+				: measureUnits;
 
 		const pushOutOfStock = (
 			hint: string,
 			allVariants: Array<{ variantId: string; name: string; totalQty: number }>,
 			chosenVariantId?: string,
 			chosenStock = 0,
+			requested?: number,
 		) => {
 			outOfStock.push(hint);
 			const alternatives = allVariants
@@ -380,6 +415,7 @@ export class ProductSearchService {
 			outOfStockDetails.push({
 				name: hint,
 				currentStock: chosenStock,
+				requested,
 				alternatives,
 			});
 		};
@@ -399,12 +435,27 @@ export class ProductSearchService {
 				pushOutOfStock(realName, product.variants, variant.variantId, stock);
 				return;
 			}
+			if (mode === 'purchase' && askOnShortage && stock < unitsRequested) {
+				stockShortages.push({
+					product,
+					variant,
+					requested: unitsRequested,
+					available: stock,
+				});
+				return;
+			}
 			const cartQty =
 				mode === 'quote' ? unitsRequested : Math.min(unitsRequested, stock);
 			addToCart(session, product, cartQty, currency, variant);
 			added++;
 			if (stock < unitsRequested) {
-				pushOutOfStock(realName, product.variants, variant.variantId, stock);
+				pushOutOfStock(
+					realName,
+					product.variants,
+					variant.variantId,
+					stock,
+					unitsRequested,
+				);
 			}
 		};
 
@@ -640,7 +691,11 @@ export class ProductSearchService {
 							requestedMeasure,
 						);
 						if (byVolume) {
-							addResolved(product, byVolume.variant, byVolume.units);
+							addResolved(
+								product,
+								byVolume.variant,
+								unitsFromMeasure(byVolume.units, qty),
+							);
 							continue;
 						}
 					}
@@ -673,7 +728,11 @@ export class ProductSearchService {
 							// NO multiplicar por qty: el NLU suele repetir el mismo número en
 							// quantity y en el peso ("4 kilos" → quantity:4 + variantHint:"4 kilos"),
 							// lo que daría 16 (4×4). Mismo criterio que la búsqueda directa.
-							addResolved(product, byWeight.variant, byWeight.units);
+							addResolved(
+								product,
+								byWeight.variant,
+								unitsFromMeasure(byWeight.units, qty),
+							);
 							continue;
 						}
 					}
@@ -724,6 +783,7 @@ export class ProductSearchService {
 			presentationChoices,
 			bulkUnavailable,
 			productChoices,
+			stockShortages,
 		};
 	};
 
