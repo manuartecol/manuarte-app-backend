@@ -896,8 +896,14 @@ export class FlowsService {
 		const currency =
 			session.lastCountryInfo?.currency ?? countryInfo?.currency ?? 'USD';
 
-		// Permitir cancelar el flujo
+		// Permitir cancelar el flujo. Con una oferta abierta ("solo me quedan 4, ¿se las
+		// incluyo?") un "no quiero" la rechaza a ella, no al pago: lo decide el NLU.
+		const answersOffer =
+			flow.step === 'awaiting_receipt' &&
+			(session.pendingStockConfirmQty !== undefined ||
+				!!session.pendingChoiceQty);
 		if (
+			!answersOffer &&
 			/\b(cancelar|cancelalo|no\s*quiero|dejalo|olvidalo)\b/i.test(
 				normalizedText,
 			)

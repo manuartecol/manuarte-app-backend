@@ -1,6 +1,7 @@
 ﻿import OpenAI from 'openai';
 import { ENV } from '../../config/env';
 import { formatPrice, getTimeGreeting, truncateText } from './utils';
+import { stockOfferWords } from './helpers/product-helpers';
 import type { CartChange, ConversationTurn } from './types';
 import {
 	CONVERSATION_HISTORY_MAX_TURNS,
@@ -36,7 +37,7 @@ SUENAS A PERSONA, NO A SISTEMA:
 - Habla en primera persona de lo que haces ("le sumé", "le quité", "le dejé", "le paso"). Nada de voz pasiva ni de avisos ("se ha agregado", "se ha eliminado", "fue actualizado").
 - Usa el pasado como se habla en Colombia: "le quité", "le sumé", "le dejé". NUNCA el pretérito compuesto ni palabras de España: nada de "he retirado", "he agregado", "he añadido", "quedó añadido", "retirar", "añadir".
 - Si el cliente ya no lleva nada, NUNCA digas que el pedido "queda vacío" o "quedó vacío": dilo como persona ("Listo, le quité la avena; por ahora no le queda nada anotado").
-- PROHIBIDO sonar a aplicación o panel: "carrito", "su pedido quedó vacío", "actualicé su pedido", "pedido actualizado", "ya no aplica", "proceso cancelado", "cancelé el proceso", "operación", "procesar su solicitud", "a continuación", "se ha registrado", "su solicitud".
+- PROHIBIDO sonar a aplicación o panel: "carrito", "su pedido quedó vacío", "actualicé su pedido", "pedido actualizado", "resumen actualizado", "ya no aplica", "proceso cancelado", "cancelé el proceso", "operación", "procesar su solicitud", "a continuación", "se ha registrado", "su solicitud".
 - Varía tus frases: no repitas la misma apertura ni el mismo cierre de tus mensajes anteriores.
 - Cuando le PIDES algo al cliente (datos, el comprobante, que elija o confirme), incluye "por favor", en distintas posiciones según suene natural: "¿Por favor me regala la dirección y la ciudad de entrega?", "¿Me regala por favor su cédula?", "por favor me envía el comprobante por aquí", "por favor me comparte el comprobante por este chat". Cuando solo le OFRECES algo ("¿Le agrego algo más?", "¿Le paso los datos?"), no hace falta.
 - Ejemplos SOLO del tono (no los copies tal cual; redacta según lo que pasó):
@@ -630,6 +631,10 @@ export interface OpenAIContext {
 	/** Stock disponible cuando el cliente pidió MÁS de lo que hay: NO se agrega nada,
 	 * se le pregunta si quiere llevar esta cantidad. Va sin `quantity` (no confirmar). */
 	stockOnlyAvailable?: number;
+	/** Unidades de ese producto que ya lleva en el pedido (la oferta es sobre ellas) */
+	stockInCart?: number;
+	/** true si stockOnlyAvailable son unidades MÁS, aparte de las que ya lleva */
+	stockIsExtra?: boolean;
 	/** Nota personalizada de stock excedido (reemplaza el mensaje genérico cuando las unidades no representan la cantidad que el cliente entiende) */
 	stockExceededNote?: string;
 	/**
@@ -869,8 +874,44 @@ const stripReceiptCloser = (text: string): string => {
 	return out;
 };
 
-/** Quita del final de un mensaje de paso a un asesor las preguntas y los ofrecimientos de ayuda. Nunca deja el texto vacío. */
-const stripHandoffCloser = (text: string): string => {
+/**
+ * Reemplaza la lista del pedido y el total que escribió el modelo por los reales. A
+ * veces agregaba una línea de algo que no entró, con precio y total inventados. Si el
+ * mensaje no trae lista, no se toca.
+ */
+const withRealOrder = (
+	text: string,
+	cart: NonNullable<OpenAIContext['cart']>,
+	currency: string,
+): string => {
+	const lines = text.split('\n');
+	const isItem = (l: string) =>
+		/^\s*[-•*]?\s*\d+\s*x\s/i.test(l) || /^\s*[-•*]\s.*=\s*\$/.test(l);
+	const isTotal = (l: string) => /^\s*\**total\b/i.test(l);
+	const at = lines.findIndex(isItem);
+	if (at < 0) return text;
+	const real = cart.map(i => {
+		const name = i.variantName ? `${i.productName} ${i.variantName}` : i.productName;
+		return i.unitPrice
+			? `- ${i.quantity}x ${name} = ${formatPrice(String(Number(i.unitPrice) * i.quantity), i.currency)}`
+			: `- ${i.quantity}x ${name}`;
+	});
+	const total = cart.reduce(
+		(sum, i) => sum + (i.unitPrice ? Number(i.unitPrice) * i.quantity : 0),
+		0,
+	);
+	const block = cart.length
+		? [...real, '', `Total: ${formatPrice(String(total), currency)}`]
+		: [];
+	const rest = lines.slice(at).filter(l => !isItem(l) && !isTotal(l));
+	return [...lines.slice(0, at), ...block, '', ...rest]
+		.join('\n')
+		.replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n')
+		.trim();
+};
+
+/** Quita del final de un mensaje (paso a un asesor, o seguido de otra pregunta) las preguntas y los ofrecimientos de ayuda. Nunca deja el texto vacío. */
+export const stripClosingQuestion = (text: string): string => {
 	let out = text.trim();
 	for (let i = 0; i < 3; i++) {
 		const m = out.match(/^([\s\S]*?[.!?\n])\s*([^.!?\n]+[.!?]?)$/);
@@ -968,12 +1009,15 @@ export class OpenAIService {
 		}
 		// Tras pedir un asesor la IA queda en pausa: una pregunta u ofrecimiento al
 		// final ("¿Algo más antes de que lo conecte?") nadie lo respondería.
-		if (ctx.intent === 'human_handoff') reply = stripHandoffCloser(reply);
+		if (ctx.intent === 'human_handoff') reply = stripClosingQuestion(reply);
 		// Esperando el comprobante, quien llama agrega el recordatorio justo
 		// después: un cierre del modelo ("¿Algo más?", "Estoy aquí para cualquier
 		// consulta") quedaría como dos cierres seguidos. El prompt ya lo prohíbe,
 		// pero el modelo lo imita del historial; se quita de forma determinística.
 		if (ctx.awaitingReceipt) reply = stripReceiptCloser(reply);
+		if (ctx.intent === 'edit_cart' && ctx.cart) {
+			reply = withRealOrder(reply, ctx.cart, ctx.currency ?? 'USD');
+		}
 		return reply;
 	};
 
@@ -1265,7 +1309,7 @@ export class OpenAIService {
 				'\nResultado REAL de los cambios que pidió el cliente (tu respuesta DEBE reflejar cada uno, sin inventar ni omitir ninguno):\n' +
 					ctx.editOutcomeNotes.map(n => `- ${n}`).join('\n') +
 					'\nTu respuesta NO PUEDE contradecir estos resultados: si aquí no dice que algo se agregó, NO se agregó (aunque el cliente lo haya pedido). ' +
-					'Solo hay algo SIN RESOLVER si una nota lo dice expresamente (no encontrado, no aplicado, sin stock, no disponible). Si el cliente pidió en peso o volumen y la nota trae unidades de una presentación, eso YA es lo que pidió (60 ml = 3 × 20 ml; 2 kilos = 2 × 1 kg): NO digas que falta esa presentación ni preguntes por ella. ' +
+					'Solo hay algo SIN RESOLVER si una nota lo dice expresamente (no encontrado, no aplicado, sin stock, no disponible). NUNCA digas que un producto no está disponible, no lo tienes o está agotado si la nota no lo dice con esas palabras: si solo quedan pocas unidades, SÍ hay. Si el cliente pidió en peso o volumen y la nota trae unidades de una presentación, eso YA es lo que pidió (60 ml = 3 × 20 ml; 2 kilos = 2 × 1 kg): NO digas que falta esa presentación ni preguntes por ella. ' +
 					(ctx.isFirstInteraction
 						? 'Como es el PRIMER mensaje (ya hay saludo de apertura), NO narres el cambio aparte ("Le agregué X"): el resumen del pedido que sigue ya lo muestra. Enlaza el saludo con la frase de resumen. '
 						: 'Estos son DATOS, no frases para copiar. Redáctalos de forma natural y cercana, en primera persona, VARIANDO la forma cada vez: "Le agregué...", "Le sumé...", "Listo, van...", "Quedó añadido...", "Le quité...", "Quitamos del pedido...", "No se la pude agregar porque está sin stock". ' +
@@ -1634,10 +1678,24 @@ export class OpenAIService {
 						`\nProducto: ${label}${sv ? ` a ${formatPrice(sv.price, currency)}` : ''}.\nIMPORTANTE: ${ctx.stockExceededNote}`,
 					);
 				} else {
+					const words = stockOfferWords(
+						p.name,
+						sv?.name,
+						ctx.stockOnlyAvailable ?? 0,
+					);
+					const left = `${words.amount}${ctx.stockIsExtra ? ' más' : ''}`;
+					const ask =
+						ctx.stockInCart && !ctx.stockIsExtra
+							? `¿Se ${words.pronoun} dejo?`
+							: `¿Se ${words.pronoun} incluyo?`;
 					parts.push(
 						`\nSTOCK INSUFICIENTE: el cliente pidió ${ctx.requestedQuantity} de "${label}" pero solo hay ${ctx.stockOnlyAvailable} disponible(s). ` +
 							`NO se agregó NADA al pedido todavía. PROHIBIDO: decir "le sumé"/"le agregué", mostrar un resumen del pedido, listar ítems o calcular un total. ` +
-							`Dile de forma natural y breve que por ahora solo tenemos ${ctx.stockOnlyAvailable} (NO repitas la cantidad que pidió: ya la sabe), y pregúntale si quiere llevar esas ${ctx.stockOnlyAvailable}. UNA sola pregunta (ej: "¿Se las incluyo?", "¿Le agrego esas ${ctx.stockOnlyAvailable}?"). NUNCA uses "te lo llevo"/"te la llevo".`,
+							`Dile de forma natural y breve que solo ${words.verb} ${left} (NO repitas la cantidad que pidió: ya la sabe), y pregúntale si los quiere, concordando el género así: "${ask}". UNA sola pregunta. ` +
+							(ctx.stockInCart
+								? `Ya lleva ${ctx.stockInCart} en su pedido y siguen ahí. `
+								: '') +
+							`NUNCA uses "te lo llevo"/"te la llevo".`,
 					);
 				}
 			} else if (ctx.quantity) {

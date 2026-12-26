@@ -250,6 +250,7 @@ export class WhatsAppAgentService {
 		session.selectedVariantName = undefined;
 		session.pendingPresentationChoice = null;
 		session.pendingStockConfirmQty = undefined;
+		session.pendingStockInCart = undefined;
 		await saveSession(botPhoneNumberId, phoneNumber, session);
 	};
 
@@ -1189,7 +1190,10 @@ export class WhatsAppAgentService {
 				);
 			if (presentationReply !== null) {
 				logInterceptedInbound('presentation_choice');
-				session.lastBotMessage = presentationReply;
+				// Cadena vacía: con el pago abierto ya salió el QR nuevo como imagen con
+				// su texto, y no hay nada más que enviar.
+				const presentationSent = presentationReply === '';
+				if (!presentationSent) session.lastBotMessage = presentationReply;
 				const presentationUserTurn: ConversationTurn = {
 					role: 'user',
 					text: truncateText(text, CONVERSATION_HISTORY_MESSAGE_MAX_CHARS),
@@ -1197,7 +1201,7 @@ export class WhatsAppAgentService {
 				};
 				const presentationBotTurn: ConversationTurn = {
 					role: 'bot',
-					text: presentationReply.slice(
+					text: (presentationReply || session.lastBotMessage || '').slice(
 						0,
 						CONVERSATION_HISTORY_MESSAGE_MAX_CHARS,
 					),
@@ -1209,14 +1213,16 @@ export class WhatsAppAgentService {
 					presentationBotTurn,
 				].slice(-CONVERSATION_HISTORY_MAX_TURNS * 2);
 				await saveSession(botPhoneNumberId, phoneNumber, session);
-				await new Promise(resolve => setTimeout(resolve, REPLY_DELAY_MS));
-				await this.sendReply(phoneNumber, botPhoneNumberId, presentationReply);
+				if (!presentationSent) {
+					await new Promise(resolve => setTimeout(resolve, REPLY_DELAY_MS));
+					await this.sendReply(phoneNumber, botPhoneNumberId, presentationReply);
+				}
 				this.logService
 					.logMessage({
 						phoneNumber,
 						botPhoneNumberId,
 						direction: 'outbound',
-						text: presentationReply,
+						text: presentationReply || session.lastBotMessage || '',
 						intent: 'presentation_choice',
 						countryPrefix,
 					})
@@ -1573,6 +1579,9 @@ export class WhatsAppAgentService {
 				cartSignature(session.cart) !== cartAtStart)
 		) {
 			session.pendingStockConfirmQty = undefined;
+		}
+		if (session.pendingStockConfirmQty === undefined) {
+			session.pendingStockInCart = undefined;
 		}
 		// Misma honestidad que en la salida desde un flujo: si la tienda está
 		// cerrada, no prometemos atención inmediata.

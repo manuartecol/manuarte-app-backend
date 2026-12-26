@@ -21,6 +21,9 @@ import {
 import {
 	detectRequestedWeightGrams,
 	resolveVariantByWeight,
+	fuzzyWordMatch,
+	productMentions,
+	mentionHasAmount,
 	detectRequestedMeasure,
 	resolveVariantByMeasure,
 	resolveVariant,
@@ -327,6 +330,9 @@ export class ProductSearchService {
 		customerText?: string,
 		/** Si hay menos stock que lo pedido, no agregar lo disponible: el caller pregunta. */
 		askOnShortage = false,
+		/** Productos ya en el pedido cuyas unidades se SUMAN a las que hay ("agrégueme 2
+		 * de avena" con 3 de avena son 5). Sin esto se fija la cantidad pedida. */
+		addsToCart?: (hint: string) => boolean,
 	): Promise<{
 		added: number;
 		outOfStock: string[];
@@ -358,6 +364,8 @@ export class ProductSearchService {
 			variant: ProductListEntry['variants'][0];
 			requested: number;
 			available: number;
+			inCart?: number;
+			mode?: 'increase' | 'set';
 		}>;
 	}> => {
 		let added = 0;
@@ -387,6 +395,8 @@ export class ProductSearchService {
 			variant: ProductListEntry['variants'][0];
 			requested: number;
 			available: number;
+			inCart?: number;
+			mode?: 'increase' | 'set';
 		}> = [];
 		// "20 fragancias de 20 ml": la medida es el tamaño de cada frasco y el 20 de
 		// adelante son las unidades. Sin esto, la medida se tomaba como el total
@@ -420,13 +430,25 @@ export class ProductSearchService {
 			});
 		};
 
+		let currentHint = '';
 		// Agrega una variante resuelta al carrito, gestionando stock y avisos de sin-stock.
 		const addResolved = (
 			product: ProductListEntry,
 			variant: ProductListEntry['variants'][0],
-			unitsRequested: number,
+			unitsAsked: number,
+			/** La cantidad salió de un peso o volumen ("5 kilos"): es el total que quiere */
+			isTotal = false,
 		) => {
 			const stock = variant.totalQty;
+			const inCart = session.cart?.find(
+				i => i.productVariantId === variant.variantId,
+			)?.quantity;
+			// Un total ("5 kilos") se fija, pero agregar nunca puede bajar lo que ya lleva
+			const sums =
+				inCart !== undefined &&
+				(!isTotal || unitsAsked <= inCart) &&
+				!!addsToCart?.(currentHint);
+			const unitsRequested = sums ? inCart + unitsAsked : unitsAsked;
 			const realName = [product.name, variant.name]
 				.filter(Boolean)
 				.join(' ')
@@ -441,6 +463,9 @@ export class ProductSearchService {
 					variant,
 					requested: unitsRequested,
 					available: stock,
+					...(inCart !== undefined
+						? { inCart, mode: sums ? ('increase' as const) : ('set' as const) }
+						: {}),
 				});
 				return;
 			}
@@ -460,6 +485,7 @@ export class ProductSearchService {
 		};
 
 		for (const item of items) {
+			currentHint = item.productHint;
 			try {
 				const qtyRequested = Math.max(1, item.quantity || 1);
 
@@ -494,6 +520,7 @@ export class ProductSearchService {
 							fromList.product,
 							{ ...fromList.variant, totalQty: liveStock },
 							fromList.units * qtyRequested,
+							fromList.units > 1,
 						);
 						continue;
 					}
@@ -642,6 +669,24 @@ export class ProductSearchService {
 								// Hay presentación por kilo → ofrecerla (mensaje natural en el caller).
 								const bulkGrams =
 									parseVariantWeightGrams(catalogBulk.name) ?? 10000;
+								// "10 kilos" sin nombrar la caja y no alcanzan los kilos sueltos: lo
+								// que importa es cuántos kilos quedan, no que falte una caja que el
+								// cliente no pidió.
+								const kilos =
+									hintGrams !== null && !form && hintGrams % 1000 === 0
+										? hintGrams / 1000
+										: null;
+								if (
+									askOnShortage &&
+									mode === 'purchase' &&
+									kilos !== null &&
+									kiloVariant.totalQty > 0 &&
+									kilos > kiloVariant.totalQty &&
+									!presentationFormKeyword(customerText)
+								) {
+									addResolved(product, kiloVariant, kilos, true);
+									continue;
+								}
 								bulkUnavailable.push({
 									product,
 									bulkName: catalogBulk.name,
@@ -695,6 +740,7 @@ export class ProductSearchService {
 								product,
 								byVolume.variant,
 								unitsFromMeasure(byVolume.units, qty),
+								byVolume.units > 1,
 							);
 							continue;
 						}
@@ -732,6 +778,7 @@ export class ProductSearchService {
 								product,
 								byWeight.variant,
 								unitsFromMeasure(byWeight.units, qty),
+								byWeight.units > 1,
 							);
 							continue;
 						}
@@ -785,6 +832,97 @@ export class ProductSearchService {
 			productChoices,
 			stockShortages,
 		};
+	};
+
+	/**
+	 * Devuelve, por cada producto que extrajo el NLU, el nombre completo que dijo el
+	 * cliente cuando el NLU lo recortó o apuntó a otro parecido: "cera de palma para
+	 * moldes" llegaba como "cera de palma" y se sumaba a la de vaso. Solo corrige si
+	 * el catálogo tiene un producto con TODAS esas palabras; si no, undefined.
+	 */
+	completeProductNames = async (
+		entries: Array<{
+			/** Producto al que apunta el cambio: el del pedido o el que nombró el NLU */
+			target: string;
+			quantity?: number;
+			measureText?: string;
+			/** false: solo ocupa su mención (p. ej. un producto que se quita) */
+			fixable: boolean;
+		}>,
+		normalizedText: string,
+		countryInfo: { currency: string; stockIds: string[] } | null,
+	): Promise<Array<string | undefined>> => {
+		const out: Array<string | undefined> = entries.map(() => undefined);
+		const covers = (target: string, words: string[]) => {
+			const tw = normalizeText(target).split(/\s+/);
+			return words.filter(w => !tw.some(t => fuzzyWordMatch(t, w)));
+		};
+		// Primero cada producto ocupa la mención que lo nombra bien; así las que sobran
+		// son las que el NLU recortó o confundió.
+		const claimed = new Set<number>();
+		const settled = entries.map(e => {
+			const own = productMentions(normalizedText, e.target).find(
+				m => !claimed.has(m.start) && covers(e.target, m.words).length === 0,
+			);
+			if (own) claimed.add(own.start);
+			return !!own;
+		});
+		for (const [idx, e] of entries.entries()) {
+			if (settled[idx] || !e.fixable) continue;
+			const free = productMentions(normalizedText, e.target).filter(
+				m => !claimed.has(m.start),
+			);
+			const byAmount = free.filter(m =>
+				mentionHasAmount(m.before, e.quantity, e.measureText),
+			);
+			const mention =
+				free.length === 1
+					? free[0]
+					: byAmount.length === 1
+						? byAmount[0]
+						: undefined;
+			if (!mention) continue;
+			// De la frase completa hacia atrás: "cera de palma para moldes urgente"
+			for (let end = mention.words.length; end >= 1; end--) {
+				const words = mention.words.slice(0, end);
+				if (covers(e.target, words).length === 0) break;
+				const phrase = words.join(' ');
+				const found = await this.buildProductReply(
+					phrase,
+					countryInfo,
+					phrase,
+				);
+				const names = [
+					...new Set(
+						[
+							...found.products.map(p => p.name),
+							...(found.outOfStockProductName ? [found.outOfStockProductName] : []),
+						].filter(n => allHintWordsMatch(phrase, n)),
+					),
+				];
+				if (names.length === 0) continue;
+				out[idx] = names.length === 1 ? names[0] : phrase;
+				claimed.add(mention.start);
+				console.log(
+					`[WhatsApp Agent] Product name completed from the message: "${e.target}" → "${out[idx]}"`,
+				);
+				break;
+			}
+			// Sin nombre mejor, la mención sigue siendo de este producto si lo nombra
+			// entero ("avena dulce" para la avena): que no la tome otro cambio.
+			if (
+				!out[idx] &&
+				covers(
+					mention.words.join(' '),
+					normalizeText(e.target)
+						.split(/\s+/)
+						.filter(w => w.length > 3 && !/\d/.test(w) && w !== 'para'),
+				).length === 0
+			) {
+				claimed.add(mention.start);
+			}
+		}
+		return out;
 	};
 
 	buildProductReply = async (

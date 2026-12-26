@@ -1,4 +1,9 @@
-import { formatPrice, normalizeText } from '../utils';
+import {
+	formatPrice,
+	normalizeText,
+	PRODUCT_FAMILY_WORDS,
+	stemTerm,
+} from '../utils';
 import { ProductListEntry, CartItem } from '../types';
 
 export function buildSelectionReply(
@@ -37,6 +42,12 @@ export function buildResumptionReply(product: ProductListEntry): string {
 	);
 }
 
+/** Palabras sin significado de producto: solo coinciden enteras, nunca como parte de otra. */
+const FUNCTION_WORDS = new Set([
+	'para', 'como', 'unos', 'unas', 'este', 'esta', 'esos', 'esas', 'todo', 'toda',
+	'otro', 'otra', 'cada', 'solo', 'sobre', 'entre',
+]);
+
 /**
  * Coincidencia difusa entre dos PALABRAS: igualdad exacta siempre vale; la
  * contención (una dentro de la otra) SOLO cuando la palabra más corta tiene
@@ -46,6 +57,9 @@ export function buildResumptionReply(product: ProductListEntry): string {
  */
 export function fuzzyWordMatch(a: string, b: string): boolean {
 	if (a === b) return true;
+	// "para" no es un pedazo de "parafina": con eso "otro kilo de parafina" cambiaba la
+	// "cera de palma para moldes"
+	if (FUNCTION_WORDS.has(a) || FUNCTION_WORDS.has(b)) return false;
 	const shorterLen = Math.min(a.length, b.length);
 	if (shorterLen < 4) return false;
 	return a.includes(b) || b.includes(a);
@@ -85,6 +99,91 @@ export function allHintWordsMatch(hint: string, candidate: string): boolean {
 	return hintWords.every(hw =>
 		candidateWords.some(cw => fuzzyWordMatch(cw, hw)),
 	);
+}
+
+/**
+ * Cómo nombrar las unidades que quedan ("6 kilos", "4") y el pronombre que les
+ * corresponde ("¿se los incluyo?", "¿se las incluyo?"). Sin esto el modelo usaba
+ * siempre el femenino, también con los kilos.
+ */
+export function stockOfferWords(
+	productName: string,
+	variantName: string | undefined,
+	units: number,
+): { amount: string; verb: 'queda' | 'quedan'; pronoun: 'lo' | 'la' | 'los' | 'las' } {
+	const label = normalizeText(`${productName} ${variantName ?? ''}`);
+	const unit = /\b1 ?(?:kg|kilo)\b/.test(label)
+		? 'kilo'
+		: /\b1 ?(?:lt|l|litro)\b/.test(label)
+			? 'litro'
+			: undefined;
+	const first = label.split(/\s+/)[0] ?? '';
+	const feminine = !unit && (/as?$/.test(first) || /^bases?$/.test(first));
+	const plural = units !== 1;
+	return {
+		amount: unit ? `${units} ${unit}${plural ? 's' : ''}` : `${units}`,
+		verb: plural ? 'quedan' : 'queda',
+		pronoun: feminine ? (plural ? 'las' : 'la') : plural ? 'los' : 'lo',
+	};
+}
+
+const MENTION_CONNECTORS = new Set(['de', 'del', 'para', 'la', 'el', 'los', 'las', 'con']);
+const MENTION_END = new Set([
+	'y', 'e', 'o', 'ni', 'pero', 'mas', 'tambien', 'ademas', 'por', 'favor',
+	'porfavor', 'porfa', 'gracias', 'que', 'mejor', 'entonces', 'ahora', 'listo',
+]);
+const isFamilyWord = (w: string): boolean =>
+	PRODUCT_FAMILY_WORDS.has(w) || PRODUCT_FAMILY_WORDS.has(stemTerm(w));
+
+/**
+ * Las veces que el mensaje nombra algo parecido a `hint`, con las palabras tal como
+ * las dijo el cliente ("cera de palma para moldes" para el hint "cera de palma").
+ * `before` es lo que va justo antes ("... 10 kilos de"). Espera el texto normalizado.
+ */
+export function productMentions(
+	normalizedText: string,
+	hint: string,
+): Array<{ start: number; words: string[]; before: string }> {
+	const hintWords = normalizeText(hint)
+		.split(/\s+/)
+		.filter(w => w.length > 2 && !MENTION_CONNECTORS.has(w) && !/\d/.test(w));
+	const tokens = normalizedText.split(/\s+/).filter(Boolean);
+	const out: Array<{ start: number; words: string[]; before: string }> = [];
+	for (let i = 0; i < tokens.length; i++) {
+		if (!hintWords.some(h => fuzzyWordMatch(tokens[i], h))) continue;
+		const words = [tokens[i]];
+		let hasFamily = isFamilyWord(tokens[i]);
+		let j = i + 1;
+		for (; j < tokens.length && words.length < 8; j++) {
+			const w = tokens[j];
+			if (MENTION_CONNECTORS.has(w)) continue;
+			if (/\d/.test(w) || MENTION_END.has(w) || w in NUMBER_WORDS) break;
+			// Otra palabra de familia abre otro producto, salvo "para jabón"
+			if (isFamilyWord(w) && hasFamily && tokens[j - 1] !== 'para') break;
+			hasFamily = hasFamily || isFamilyWord(w);
+			if (w.length > 2) words.push(w);
+		}
+		out.push({
+			start: i,
+			words,
+			before: tokens.slice(Math.max(0, i - 4), i).join(' '),
+		});
+		i = j - 1;
+	}
+	return out;
+}
+
+/** true si justo antes de nombrar el producto el cliente dijo esa cantidad ("10 kilos de"). */
+export function mentionHasAmount(
+	before: string,
+	quantity: number | undefined,
+	measureText: string | undefined,
+): boolean {
+	const lead = before.replace(/(\s+(?:de|del|la|el|los|las))+$/, '');
+	if (measureText) return lead.endsWith(normalizeText(measureText));
+	if (quantity === undefined) return false;
+	const last = lead.split(/\s+/).pop() ?? '';
+	return last === String(quantity) || NUMBER_WORDS[last] === quantity;
 }
 
 export function resolveVariant(

@@ -107,7 +107,13 @@ export interface CartChangeResult {
 		variant: ProductListEntry['variants'][0];
 		requested: number;
 		available: number;
+		/** Unidades que ya lleva en el pedido (`requested` y `available` son totales) */
+		inCart?: number;
+		/** Sobre algo que ya lleva: pidió sumar ('increase') o fijar un total ('set') */
+		mode?: 'increase' | 'set';
 	};
+	/** Ya lleva todo lo que hay de este producto: no se le puede sumar más */
+	noMoreStock?: boolean;
 }
 
 export interface PendingQuoteFlow {
@@ -277,6 +283,9 @@ export interface UserSession {
 	lastQuoteSerial?: string;
 	/** Cantidad capeada al stock cuando fue insuficiente; el siguiente "Sí" la confirma */
 	pendingStockConfirmQty?: number;
+	/** La oferta de pendingStockConfirmQty es sobre algo que ya lleva: cuántas tenía y
+	 * si pidió sumar o fijar un total. La cantidad pendiente es siempre el total. */
+	pendingStockInCart?: { variantId?: string; quantity: number; mode: 'increase' | 'set' };
 	/** Cantidad pedida antes de mostrar opciones: se aplica cuando el cliente elige una de ellas */
 	pendingChoiceQty?: {
 		quantity: number;
