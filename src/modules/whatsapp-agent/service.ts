@@ -1549,6 +1549,7 @@ export class WhatsAppAgentService {
 		// las incluyo?"): si no la tomó en este turno, un "sí" posterior a otra
 		// cosa no debe agregar esas unidades.
 		const pendingStockAtStart = session.pendingStockConfirmQty;
+		const stockOfferAtStart = session.stockOfferSeq;
 
 		let handlerReply: string;
 		try {
@@ -1575,6 +1576,7 @@ export class WhatsAppAgentService {
 		if (
 			pendingStockAtStart !== undefined &&
 			session.pendingStockConfirmQty === pendingStockAtStart &&
+			session.stockOfferSeq === stockOfferAtStart &&
 			(MOVES_ON_FROM_CHOICE.has(intent) ||
 				cartSignature(session.cart) !== cartAtStart)
 		) {

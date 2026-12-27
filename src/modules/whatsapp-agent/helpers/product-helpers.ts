@@ -135,6 +135,71 @@ const MENTION_END = new Set([
 const isFamilyWord = (w: string): boolean =>
 	PRODUCT_FAMILY_WORDS.has(w) || PRODUCT_FAMILY_WORDS.has(stemTerm(w));
 
+export type ProductMention = {
+	start: number;
+	words: string[];
+	/** Lo que va justo antes ("... 10 kilos de") y todo lo que va después */
+	before: string;
+	after: string;
+	/** Lo que dijo el cliente, tal cual ("ceras de palma") */
+	text: string;
+};
+
+const PRESENTATION_WORDS = /^(bloques?|cajas?|bultos?|pacas?|kilos?|litros?|gramos?)$/;
+
+/** Las palabras del nombre de un producto que lo distinguen de otros y el cliente no dijo. */
+export function unsaidNameWords(name: string, said: string[]): string[] {
+	return normalizeText(name)
+		.split(/[^a-z0-9]+/)
+		.filter(
+			w =>
+				w.length > 2 &&
+				!/\d/.test(w) &&
+				!MENTION_CONNECTORS.has(w) &&
+				!PRESENTATION_WORDS.test(w) &&
+				!isFamilyWord(w) &&
+				!said.some(s => fuzzyWordMatch(s, w)),
+		);
+}
+
+/** Las palabras de la mención sin la presentación ("cera de palma en caja" → cera, palma). */
+export const productWordsOf = (m: ProductMention): string[] =>
+	m.words.filter(w => !PRESENTATION_WORDS.test(w));
+
+const MEASURE =
+	'\\d+(?:[.,]\\d+)?\\s?(?:kilogramos?|kilos?|kgs?|gramos?|grs?|g|litros?|lts?|l|mililitros?|ml|cc)';
+
+/** La medida dicha justo después del producto ("fragancias de vainilla de 20 ml" → "20 ml"). */
+export function measureAfterMention(m: ProductMention): string | undefined {
+	return new RegExp(`^(${MEASURE})(?=\\s|$|[.,;])(?!\\s+(?:de|del)\\b)`).exec(
+		m.after,
+	)?.[1];
+}
+
+/** El peso o volumen dicho justo antes ("2 kilos de cera de palma" → "2 kilos"). */
+export function measureBeforeMention(m: ProductMention): string | undefined {
+	const lead = m.before.replace(/(\s+(?:de|del|la|el|los|las))+$/, '');
+	return new RegExp(`(?:^|\\s)(${MEASURE})$`).exec(lead)?.[1];
+}
+
+/** true si el mensaje solo nombra el producto ("la de soya", "mejor la de soya, por favor"). */
+export function onlyNamesProduct(m: ProductMention, normalizedText: string): boolean {
+	const lead = normalizedText.split(/\s+/).filter(Boolean).slice(0, m.start);
+	return (
+		lead.every(w => PICK_WORDS.has(w.replace(/[.,;]/g, ''))) &&
+		/^(?:(?:por favor|porfavor|porfa|gracias)[.,!]*\s*)*$/.test(m.after)
+	);
+}
+const PICK_WORDS = new Set([
+	'la', 'el', 'los', 'las', 'de', 'del', 'esa', 'ese', 'si', 'bueno', 'listo',
+	'entonces', 'pues', 'mejor', 'quiero', 'prefiero', 'deme', 'dame', 'regaleme',
+	'agregueme', 'sumeme', 'sumele',
+]);
+
+/** true si habla de más de lo mismo ("otra cera", "2 ceras más"), no de un producto nuevo. */
+export const asksForMoreOfSame = (m: ProductMention): boolean =>
+	/\b(otr[oa]s?|mas)\b/.test(m.before) || /^mas\b/.test(m.after);
+
 /**
  * Las veces que el mensaje nombra algo parecido a `hint`, con las palabras tal como
  * las dijo el cliente ("cera de palma para moldes" para el hint "cera de palma").
@@ -143,12 +208,12 @@ const isFamilyWord = (w: string): boolean =>
 export function productMentions(
 	normalizedText: string,
 	hint: string,
-): Array<{ start: number; words: string[]; before: string }> {
+): ProductMention[] {
 	const hintWords = normalizeText(hint)
 		.split(/\s+/)
 		.filter(w => w.length > 2 && !MENTION_CONNECTORS.has(w) && !/\d/.test(w));
 	const tokens = normalizedText.split(/\s+/).filter(Boolean);
-	const out: Array<{ start: number; words: string[]; before: string }> = [];
+	const out: ProductMention[] = [];
 	for (let i = 0; i < tokens.length; i++) {
 		if (!hintWords.some(h => fuzzyWordMatch(tokens[i], h))) continue;
 		const words = [tokens[i]];
@@ -167,6 +232,11 @@ export function productMentions(
 			start: i,
 			words,
 			before: tokens.slice(Math.max(0, i - 4), i).join(' '),
+			after: tokens.slice(j).join(' '),
+			text: tokens
+				.slice(i, j)
+				.join(' ')
+				.replace(/(\s+(?:de|del|para|la|el|los|las|con))+$/, ''),
 		});
 		i = j - 1;
 	}

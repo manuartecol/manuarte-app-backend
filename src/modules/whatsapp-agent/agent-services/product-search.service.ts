@@ -23,6 +23,11 @@ import {
 	resolveVariantByWeight,
 	fuzzyWordMatch,
 	productMentions,
+	asksForMoreOfSame,
+	measureAfterMention,
+	measureBeforeMention,
+	productWordsOf,
+	unsaidNameWords,
 	mentionHasAmount,
 	detectRequestedMeasure,
 	resolveVariantByMeasure,
@@ -316,6 +321,8 @@ export class ProductSearchService {
 			productHint: string;
 			quantity: number;
 			variantHint?: string;
+			/** Calza con varios productos: no resolver con la lista que quedó de antes */
+			askWhich?: boolean;
 		}>,
 		session: UserSession,
 		currency: string,
@@ -492,7 +499,7 @@ export class ProductSearchService {
 				// 1) Resolver contra la lista activa de la conversación: si el bot
 				//    acaba de mostrar opciones, el hint se refiere a una de ellas.
 				const fromList = this.resolveFromActiveList(
-					session.lastProductList,
+					item.askWhich ? undefined : session.lastProductList,
 					item.productHint,
 					item.variantHint,
 				);
@@ -848,11 +855,40 @@ export class ProductSearchService {
 			measureText?: string;
 			/** false: solo ocupa su mención (p. ej. un producto que se quita) */
 			fixable: boolean;
+			/** El cambio agrega producto: si lo dicho calza con varios, hay que preguntar */
+			adds: boolean;
 		}>,
 		normalizedText: string,
 		countryInfo: { currency: string; stockIds: string[] } | null,
-	): Promise<Array<string | undefined>> => {
-		const out: Array<string | undefined> = entries.map(() => undefined);
+		session: UserSession,
+	): Promise<
+		Array<{
+			name?: string;
+			/** `name` calza con varios productos y el cliente no dijo cuál */
+			askWhich?: boolean;
+			/** La medida que dijo junto al producto ("20 ml") */
+			measure?: string;
+			/** El peso o volumen que pidió ("2 kilos de ...") */
+			amount?: string;
+		}>
+	> => {
+		const out: Array<{
+			name?: string;
+			askWhich?: boolean;
+			measure?: string;
+			amount?: string;
+		}> = entries.map(() => ({}));
+		const catalogNames = async (phrase: string): Promise<string[]> => {
+			const found = await this.buildProductReply(phrase, countryInfo, phrase);
+			return [
+				...new Set(
+					[
+						...found.products.map(p => p.name),
+						...(found.outOfStockProductName ? [found.outOfStockProductName] : []),
+					].filter(n => allHintWordsMatch(phrase, n)),
+				),
+			];
+		};
 		const covers = (target: string, words: string[]) => {
 			const tw = normalizeText(target).split(/\s+/);
 			return words.filter(w => !tw.some(t => fuzzyWordMatch(t, w)));
@@ -865,8 +901,43 @@ export class ProductSearchService {
 				m => !claimed.has(m.start) && covers(e.target, m.words).length === 0,
 			);
 			if (own) claimed.add(own.start);
-			return !!own;
+			return own;
 		});
+		for (const [idx, e] of entries.entries()) {
+			const own = settled[idx];
+			if (!own || !e.adds) continue;
+			out[idx].measure = measureAfterMention(own);
+			out[idx].amount = measureBeforeMention(own);
+			// "2 ceras apf": el NLU lo vuelve el nombre completo de una de ellas (la que ya
+			// estaba en el pedido o la última que se ofreció). Si lo dicho calza con varias
+			// y no se está hablando de una en concreto, se pregunta cuál.
+			const words = productWordsOf(own);
+			const phrase = words.join(' ');
+			if (!phrase) continue;
+			const cartNames = (session.cart ?? [])
+				.map(i => i.productName)
+				.filter(n => allHintWordsMatch(phrase, n));
+			const known = [
+				e.target,
+				...cartNames,
+				...(session.lastProductList ?? [])
+					.map(p => p.name)
+					.filter(n => allHintWordsMatch(phrase, n)),
+			];
+			if (
+				!known.some(n => unsaidNameWords(n, words).length > 0) ||
+				(cartNames.length > 0 && asksForMoreOfSame(own)) ||
+				this.isAboutShownProduct(session, phrase, cartNames.length > 0)
+			) {
+				continue;
+			}
+			if ((await catalogNames(phrase)).length < 2) continue;
+			out[idx].name = words.length === own.words.length ? own.text : phrase;
+			out[idx].askWhich = true;
+			console.log(
+				`[WhatsApp Agent] "${out[idx].name}" matches several products, not assuming "${e.target}"`,
+			);
+		}
 		for (const [idx, e] of entries.entries()) {
 			if (settled[idx] || !e.fixable) continue;
 			const free = productMentions(normalizedText, e.target).filter(
@@ -887,31 +958,23 @@ export class ProductSearchService {
 				const words = mention.words.slice(0, end);
 				if (covers(e.target, words).length === 0) break;
 				const phrase = words.join(' ');
-				const found = await this.buildProductReply(
-					phrase,
-					countryInfo,
-					phrase,
-				);
-				const names = [
-					...new Set(
-						[
-							...found.products.map(p => p.name),
-							...(found.outOfStockProductName ? [found.outOfStockProductName] : []),
-						].filter(n => allHintWordsMatch(phrase, n)),
-					),
-				];
+				const names = await catalogNames(phrase);
 				if (names.length === 0) continue;
-				out[idx] = names.length === 1 ? names[0] : phrase;
+				out[idx].name = names.length === 1 ? names[0] : phrase;
+				if (e.adds) {
+					out[idx].measure = measureAfterMention(mention);
+					out[idx].amount = measureBeforeMention(mention);
+				}
 				claimed.add(mention.start);
 				console.log(
-					`[WhatsApp Agent] Product name completed from the message: "${e.target}" → "${out[idx]}"`,
+					`[WhatsApp Agent] Product name completed from the message: "${e.target}" → "${out[idx].name}"`,
 				);
 				break;
 			}
 			// Sin nombre mejor, la mención sigue siendo de este producto si lo nombra
 			// entero ("avena dulce" para la avena): que no la tome otro cambio.
 			if (
-				!out[idx] &&
+				!out[idx].name &&
 				covers(
 					mention.words.join(' '),
 					normalizeText(e.target)
@@ -923,6 +986,29 @@ export class ProductSearchService {
 			}
 		}
 		return out;
+	};
+
+	/**
+	 * true si el cliente habla de un producto que se le acaba de mostrar ("la de soya"
+	 * tras dos opciones): ahí el nombre corto basta. La lista de la sesión dura más que
+	 * la pregunta, así que con el resumen del pedido de por medio ya no cuenta.
+	 */
+	private isAboutShownProduct = (
+		session: UserSession,
+		phrase: string,
+		inCart: boolean,
+	): boolean => {
+		const shown = (session.lastProductList ?? []).filter(p =>
+			allHintWordsMatch(phrase, p.name),
+		).length;
+		const last = session.lastBotMessage ?? '';
+		const asked =
+			/^\s*\d+[.)]\s/m.test(last) ||
+			session.pendingStockConfirmQty !== undefined ||
+			!!session.pendingChoiceQty ||
+			!!session.pendingPresentationChoice;
+		if (asked) return shown === 1;
+		return shown > 0 && !inCart && !!last && !/^\s*\**total\b/im.test(last);
 	};
 
 	buildProductReply = async (

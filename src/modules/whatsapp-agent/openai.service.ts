@@ -206,6 +206,9 @@ const INTENT_SYSTEM_PROMPT = `Eres el clasificador inteligente de intención de 
 
 Devuelve ÚNICAMENTE un objeto JSON sin texto adicional.
 
+CAMPO SIEMPRE REQUERIDO junto a primary y secondary (al final del JSON, aunque los ejemplos no lo muestren):
+- "nextStep": "pay" si el mensaje dice que quiere o va a pagar; "quote" si pide la cotización; "none" si no dice ninguna de las dos ("eso es todo" a secas es "none").
+
 CAMPOS SIEMPRE REQUERIDOS en primary y secondary:
 - "reasoning": string explicando brevemente el intent detectado (puede ser vacío "" para intents simples)
 - "changes": array de cambios al carrito. OBLIGATORIO para edit_cart con los cambios concretos. Para cualquier otro intent, devuelve [].
@@ -218,7 +221,7 @@ INTENCIONES VÁLIDAS:
 - edit_cart: el cliente modifica su pedido actual. INCLUYE "changes" con los cambios específicos.
 - request_quote: el cliente pide COTIZACIÓN con esa palabra o equivalente ("cotízame", "me pasa una cotización"). "Factúrame X", "véndeme X" o "despáchame X" NO son cotización: son pedidos de agregar X (multi_product_add, edit_cart "new" o search_product con quantity).
 - purchase_intent: el cliente quiere comprar AHORA (decisión tomada, acción inmediata). Incluye preguntar o pedir un MEDIO DE PAGO con el que pagaría su pedido ("¿puedo pagar con tarjeta?", "mándame el link de pago", "le pago por Nequi"): en ese caso agrega "paymentMethod".
-- order_complete: el bot acaba de preguntar si desea agregar algo más, hay [carrito actual], y el cliente responde que eso es todo ("solo eso", "nada más", "eso es todo", "así está bien", "no, gracias, eso era"). Cierra el PEDIDO, no la conversación: NO es farewell. Si en vez de cerrar pide la cotización o pagar, usa request_quote o purchase_intent.
+- order_complete: SOLO si el mensaje no menciona pagar ni la cotización. El bot acaba de preguntar si desea agregar algo más, hay [carrito actual], y el cliente responde que eso es todo ("solo eso", "nada más", "eso es todo", "así está bien", "no, gracias, eso era"). Cierra el PEDIDO, no la conversación: NO es farewell. Si además de cerrar dice qué sigue, manda ESO y NUNCA order_complete: "eso es todo, quiero pagar", "eso es todo, voy a pagar" o "eso sería todo para pagar" son purchase_intent; "nada más, páseme la cotización" es request_quote.
 - cancel_order: el cliente DESISTE de todo el pedido o de la compra: ya no va a llevar nada ("ya no voy a llevar nada", "mejor no, olvídelo", "cancele todo", "ya no lo necesito", "déjelo, ya no voy a comprar"). NO es cancel_order quitar UNO de los productos ("ya no voy a llevar la avena" es edit_cart con remove), ni "así está bien" o "déjelo así" para decir que el pedido queda como está (eso es order_complete), ni aplazar sin desistir ("luego le escribo", "lo pienso": objection o farewell).
 - multi_product_add: el cliente pide 2+ productos con cantidades en un mensaje.
 - objection: SOLO objeción de PRECIO/valor sobre un producto ("está caro", "muy costoso", "no tengo para tanto") o que lo pensará. NO es objection una queja del servicio ni pedir un humano.
@@ -402,6 +405,7 @@ PESO O VOLUMEN SIEMPRE EN variantHint (para search_product/select_product):
 
 EJEMPLOS:
 "el 2" → {"primary":{"intent":"select_product","selectionIndexes":[2]},"secondary":null}
+"la de soya" (el bot acaba de preguntar "¿Cuál prefiere?" y la lista activa tiene 1. Cera de Soya, 2. Cera de Palma) → {"primary":{"intent":"select_product","selectionIndexes":[1]},"secondary":null}
 "quiero 5 de la 1" → {"primary":{"intent":"select_product","selectionIndexes":[1],"quantity":5},"secondary":null}
 "tienes cera de soja apf de 5 kilos" → {"primary":{"intent":"search_product","searchQuery":"cera de soja apf"},"secondary":null}
 "1 termometro" → {"primary":{"intent":"search_product","searchQuery":"termometro","quantity":1},"secondary":null}
@@ -417,6 +421,9 @@ EJEMPLOS:
 "necesito la dirección" → {"primary":{"intent":"general_question","faqTopic":"store_location"},"secondary":null}
 "¿puedo cambiar mi dirección de entrega?" → {"primary":{"intent":"general_question"},"secondary":null}
 "solo eso" (el bot acaba de preguntar "¿Le agrego algo más?" y hay carrito) → {"primary":{"intent":"order_complete"},"secondary":null}
+"eso es todo, quiero pagar" (el bot acaba de preguntar "¿Le agrego algo más?" y hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"none"},"secondary":null}
+"listo, eso es todo, voy a pagar" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"none"},"secondary":null}
+"solo eso, me pasa la cotización" (hay carrito) → {"primary":{"intent":"request_quote"},"secondary":null}
 "mejor déjelo así, ya no voy a llevar nada" (hay carrito) → {"primary":{"intent":"cancel_order"},"secondary":null}
 "ya no voy a llevar la avena" (hay carrito con avena) → {"primary":{"intent":"edit_cart","changes":[{"action":"remove","product":"avena"}]},"secondary":null}
 "voy a pagar" (hay carrito) → {"primary":{"intent":"purchase_intent","paymentMethod":"none"},"secondary":null}
@@ -573,8 +580,11 @@ const NLU_SCHEMA = {
 	properties: {
 		primary: NLU_INTENT_SCHEMA,
 		secondary: { anyOf: [{ type: 'null' }, NLU_INTENT_SCHEMA] },
+		// Qué pide hacer con su pedido. Va aparte porque "eso es todo, quiero pagar" cierra
+		// el pedido y pide pagar a la vez, y el modelo a veces solo marcaba el cierre.
+		nextStep: { type: 'string', enum: ['pay', 'quote', 'none'] },
 	},
-	required: ['primary', 'secondary'],
+	required: ['primary', 'secondary', 'nextStep'],
 	additionalProperties: false,
 };
 
@@ -1112,14 +1122,74 @@ export class OpenAIService {
 		const parsed = JSON.parse(raw) as {
 			primary?: Record<string, unknown>;
 			secondary?: Record<string, unknown> | null;
+			nextStep?: string;
 		};
 
+		const primary = this.parseNLUIntent(parsed.primary ?? {});
+		// Cerró el pedido y además dijo qué sigue: manda lo que sigue
+		if (primary.intent === 'order_complete') {
+			if (parsed.nextStep === 'pay') primary.intent = 'purchase_intent';
+			else if (parsed.nextStep === 'quote') primary.intent = 'request_quote';
+		}
+
+
 		return {
-			primary: this.parseNLUIntent(parsed.primary ?? {}),
+			primary,
 			secondary: parsed.secondary
 				? this.parseNLUIntent(parsed.secondary)
 				: null,
 		};
+	};
+
+	/**
+	 * Con una oferta abierta, si el cliente cancela todo el pedido o solo dice que no a lo
+	 * ofrecido: "no, mejor no" y "cancele todo" llegan ambos como cancel_order. Se pregunta
+	 * aparte porque como campo del NLU repetía la intención ya elegida o alteraba las demás.
+	 * Ante la duda o un fallo, false: no se borra el pedido.
+	 */
+	cancelsWholeOrder = async (
+		userMessage: string,
+		offer: string,
+	): Promise<boolean> => {
+		try {
+			const response = await this.client.chat.completions.create({
+				model: 'gpt-4o-mini',
+				messages: [
+					{
+						role: 'system',
+						content:
+							'Un cliente tiene un pedido armado por WhatsApp y la vendedora le acaba de hacer una pregunta sobre UN producto más. Clasifica su respuesta:\n' +
+							'- "pedido": el mensaje dice expresamente que ya no quiere nada, que cancela todo, el pedido o la compra. Ej: "cancele todo", "ya no voy a llevar nada", "cancele el pedido", "ya no quiero comprar".\n' +
+							'- "producto": dice que no a ese producto, sin hablar del pedido completo. Ej: "no, mejor no", "mejor no", "no los quiero", "no, gracias", "esa no", "ninguna", "déjelo así" (deja el pedido como está). "Eso", "esa" o "esos" son el producto ofrecido, aunque diga "cancele" o "nada": "cancele eso", "no quiero nada de eso".\n' +
+							'Primero escribe en "alcance" qué es lo que dice que no quiere, con sus palabras. "Nada" a secas es todo el pedido; "nada de eso", "nada de esos" o "nada de esa" es solo lo ofrecido.\n' +
+							'Si no es expreso que cancela todo, es "producto".',
+					},
+					{ role: 'user', content: `Vendedora: ${offer}\nCliente: ${userMessage}` },
+				],
+				temperature: 0,
+				response_format: {
+					type: 'json_schema',
+					json_schema: {
+						name: 'rejection',
+						strict: true,
+						schema: {
+							type: 'object',
+							properties: {
+								alcance: { type: 'string' },
+								rechaza: { type: 'string', enum: ['producto', 'pedido'] },
+							},
+							required: ['alcance', 'rechaza'],
+							additionalProperties: false,
+						},
+					},
+				},
+			});
+			const raw = response.choices[0]?.message?.content ?? '{}';
+			return (JSON.parse(raw) as { rechaza?: string }).rechaza === 'pedido';
+		} catch (err) {
+			console.error('[WhatsApp Agent] Could not tell what the customer rejects:', err);
+			return false;
+		}
 	};
 
 	private parseNLUIntent = (raw: Record<string, unknown>): NLUIntent => {

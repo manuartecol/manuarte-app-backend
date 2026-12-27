@@ -62,6 +62,8 @@ export interface CartChange {
 	weightText?: string;
 	/** Cambio de PRESENTACIÓN deseada ("500 g", "2 kilos") — no es cantidad */
 	variant?: string;
+	/** Lo que dijo el cliente calza con varios productos: hay que preguntarle cuál */
+	askWhich?: boolean;
 }
 
 /** Resultado de aplicar un CartChange. Permite que la respuesta al cliente refleje lo que realmente pasó. */
@@ -283,6 +285,10 @@ export interface UserSession {
 	lastQuoteSerial?: string;
 	/** Cantidad capeada al stock cuando fue insuficiente; el siguiente "Sí" la confirma */
 	pendingStockConfirmQty?: number;
+	/** Se le acaba de preguntar kilos sueltos o caja y no eligió: un "no" rechaza eso, no el pedido. */
+	presentationAsked?: boolean;
+	/** Cambia con cada oferta por poco stock: distingue una nueva de la anterior aunque ofrezca las mismas unidades. */
+	stockOfferSeq?: number;
 	/** La oferta de pendingStockConfirmQty es sobre algo que ya lleva: cuántas tenía y
 	 * si pidió sumar o fijar un total. La cantidad pendiente es siempre el total. */
 	pendingStockInCart?: { variantId?: string; quantity: number; mode: 'increase' | 'set' };
