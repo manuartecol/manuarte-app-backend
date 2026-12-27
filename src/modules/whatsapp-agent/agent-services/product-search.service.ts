@@ -23,6 +23,9 @@ import {
 	resolveVariantByWeight,
 	fuzzyWordMatch,
 	productMentions,
+	isRejectedMention,
+	namesFamily,
+	type ProductMention,
 	asksForMoreOfSame,
 	measureAfterMention,
 	measureBeforeMention,
@@ -898,11 +901,49 @@ export class ProductSearchService {
 		const claimed = new Set<number>();
 		const settled = entries.map(e => {
 			const own = productMentions(normalizedText, e.target).find(
-				m => !claimed.has(m.start) && covers(e.target, m.words).length === 0,
+				m =>
+					!claimed.has(m.start) &&
+					!(e.adds && isRejectedMention(m)) &&
+					covers(e.target, m.words).length === 0,
 			);
 			if (own) claimed.add(own.start);
 			return own;
 		});
+		// "Quiero la de soya, no la de palma": lo que distingue al producto va suelto, sin
+		// "cera" al lado. Son las palabras del NLU que el cliente dijo fuera de otra mención.
+		const tokens = normalizedText.split(/[^a-z0-9]+/).filter(w => w.length > 2);
+		const looseWords = (target: string, words: string[]): string[] => {
+			const named = new Set([
+				...words,
+				...settled.flatMap((m, i) => (m && !entries[i].adds ? m.words : [])),
+			]);
+			return unsaidNameWords(target, [...named]).filter(w =>
+				tokens.some(t => fuzzyWordMatch(t, w)),
+			);
+		};
+		const byLooseWords = async (
+			target: string,
+			mention: ProductMention | undefined,
+		): Promise<string | undefined> => {
+			const said = mention ? productWordsOf(mention) : [];
+			const loose = looseWords(target, said);
+			const family = normalizeText(target).split(/\s+/)[0];
+			const tries: string[][] = [];
+			if (mention && !namesFamily(mention)) {
+				// "La cera apf... quiero la de soya": el tipo lo dijo en la otra mención
+				const others = productMentions(normalizedText, target)
+					.filter(m => m.start !== mention.start && namesFamily(m) && !isRejectedMention(m))
+					.map(productWordsOf);
+				tries.push(...others.map(o => [...o, ...said]), [family, ...said]);
+			}
+			if (loose.length > 0) tries.push([family, ...said, ...loose], [family, ...loose]);
+			for (const words of tries.map(t => [...new Set(t)])) {
+				const phrase = words.join(' ');
+				const names = await catalogNames(phrase);
+				if (names.length > 0) return names.length === 1 ? names[0] : phrase;
+			}
+			return undefined;
+		};
 		for (const [idx, e] of entries.entries()) {
 			const own = settled[idx];
 			if (!own || !e.adds) continue;
@@ -914,6 +955,14 @@ export class ProductSearchService {
 			const words = productWordsOf(own);
 			const phrase = words.join(' ');
 			if (!phrase) continue;
+			// "La cera apf... quiero la de soya": entre las dos menciones ya dijo cuál
+			if (!namesFamily(own)) {
+				const joined = await byLooseWords(e.target, own);
+				if (joined && (await catalogNames(joined)).length === 1) {
+					out[idx].name = joined;
+					continue;
+				}
+			}
 			const cartNames = (session.cart ?? [])
 				.map(i => i.productName)
 				.filter(n => allHintWordsMatch(phrase, n));
@@ -931,7 +980,19 @@ export class ProductSearchService {
 			) {
 				continue;
 			}
-			if ((await catalogNames(phrase)).length < 2) continue;
+			const chosen = await byLooseWords(e.target, own);
+			const options = await catalogNames(chosen ?? phrase);
+			if (options.length === 0) continue;
+			if (options.length === 1) {
+				// El NLU inventa nombres ("cera de soya para moldes"): vale el del catálogo
+				if (chosen || !allHintWordsMatch(e.target, options[0])) out[idx].name = options[0];
+				continue;
+			}
+			if (chosen) {
+				out[idx].name = chosen;
+				out[idx].askWhich = true;
+				continue;
+			}
 			out[idx].name = words.length === own.words.length ? own.text : phrase;
 			out[idx].askWhich = true;
 			console.log(
@@ -941,8 +1002,19 @@ export class ProductSearchService {
 		for (const [idx, e] of entries.entries()) {
 			if (settled[idx] || !e.fixable) continue;
 			const free = productMentions(normalizedText, e.target).filter(
-				m => !claimed.has(m.start),
+				m => !claimed.has(m.start) && !(e.adds && isRejectedMention(m)),
 			);
+			const chosen = e.adds
+				? await byLooseWords(e.target, free.length === 1 ? free[0] : undefined)
+				: undefined;
+			if (chosen) {
+				out[idx].name = chosen;
+				if (free.length === 1) claimed.add(free[0].start);
+				console.log(
+					`[WhatsApp Agent] Product name completed from the message: "${e.target}" → "${chosen}"`,
+				);
+				continue;
+			}
 			const byAmount = free.filter(m =>
 				mentionHasAmount(m.before, e.quantity, e.measureText),
 			);
@@ -986,6 +1058,30 @@ export class ProductSearchService {
 			}
 		}
 		return out;
+	};
+
+	/**
+	 * "La cera quiero la de soya" llega como otra presentación de la de palma. Si el detalle
+	 * es de otro producto de la misma familia, devuelve cómo buscarlo.
+	 */
+	findSiblingProduct = async (
+		productName: string,
+		detail: string,
+		countryInfo: { currency: string; stockIds: string[] } | null,
+	): Promise<{ name: string; products: ProductListEntry[] } | null> => {
+		if (/\d/.test(detail) || presentationFormKeyword(detail)) return null;
+		const words = normalizeText(detail)
+			.split(/[^a-z0-9]+/)
+			.filter(w => w.length > 3);
+		if (words.length === 0) return null;
+		const family = normalizeText(productName).split(/\s+/)[0];
+		const phrase = [...new Set([family, ...words])].join(' ');
+		const found = await this.buildProductReply(phrase, countryInfo, phrase);
+		const products = found.products.filter(
+			p => p.name !== productName && allHintWordsMatch(phrase, p.name),
+		);
+		if (products.length === 0) return null;
+		return { name: products.length === 1 ? products[0].name : phrase, products };
 	};
 
 	/**

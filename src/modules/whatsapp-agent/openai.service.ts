@@ -1192,6 +1192,37 @@ export class OpenAIService {
 		}
 	};
 
+	/**
+	 * Explica lo que NO se pudo cambiar en el pedido. Va aparte de la confirmación, y sin
+	 * ver el pedido: con todo junto el modelo decía "Hecho" de cambios que no se hicieron.
+	 */
+	explainNotChanged = async (input: {
+		userMessage: string;
+		editOutcomeNotes: string[];
+	}): Promise<string> => {
+		const response = await this.client.chat.completions.create({
+			model: 'gpt-4o-mini',
+			messages: [
+				{
+					role: 'system',
+					content:
+						'Eres Gema, vendedora de Manuarte (insumos para velas y jabones), y le escribes por WhatsApp a un cliente, tratándolo de usted, con calidez y sin tecnicismos.\n' +
+						'El cliente pidió un cambio en su pedido y esto NO se pudo hacer:\n' +
+						input.editOutcomeNotes.map(n => `- ${n}`).join('\n') +
+						'\n\nEscribe una o dos frases cortas: qué no se pudo y por qué, según esos datos, y termina con UNA pregunta que ayude a resolverlo.\n' +
+						'Habla en primera persona, como en la tienda. Ej: "No encontré la cera de unicornio. ¿Me la describe un poco, por favor?", "Esa cera solo la tengo de 1 kilo. ¿Le sirve así?".\n' +
+						'Prohibido: "lamentablemente", "no hemos podido", "inventario"; decir que hiciste, quitaste, agregaste, dejaste o cambiaste algo; abrir con "Hecho" o "Listo"; saludar; mostrar el pedido o precios; inventar productos o motivos; hablar de "carrito", "sistema" o "presentación no encontrada".',
+				},
+				{ role: 'user', content: input.userMessage },
+			],
+			temperature: 0.4,
+			max_tokens: 160,
+		});
+		const text = response.choices[0]?.message?.content?.trim();
+		if (!text) throw new Error('Empty explanation');
+		return text;
+	};
+
 	private parseNLUIntent = (raw: Record<string, unknown>): NLUIntent => {
 		const validIntents: AIDetectedIntent[] = [
 			'select_product',

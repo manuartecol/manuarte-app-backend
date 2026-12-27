@@ -131,6 +131,7 @@ const MENTION_CONNECTORS = new Set(['de', 'del', 'para', 'la', 'el', 'los', 'las
 const MENTION_END = new Set([
 	'y', 'e', 'o', 'ni', 'pero', 'mas', 'tambien', 'ademas', 'por', 'favor',
 	'porfavor', 'porfa', 'gracias', 'que', 'mejor', 'entonces', 'ahora', 'listo',
+	'no', 'sino', 'quiero', 'prefiero', 'quite', 'agregueme', 'deme', 'cambiela', 'cambielo',
 ]);
 const isFamilyWord = (w: string): boolean =>
 	PRODUCT_FAMILY_WORDS.has(w) || PRODUCT_FAMILY_WORDS.has(stemTerm(w));
@@ -212,14 +213,17 @@ export function productMentions(
 	const hintWords = normalizeText(hint)
 		.split(/\s+/)
 		.filter(w => w.length > 2 && !MENTION_CONNECTORS.has(w) && !/\d/.test(w));
-	const tokens = normalizedText.split(/\s+/).filter(Boolean);
+	const raw = normalizedText.split(/\s+/).filter(Boolean);
+	// "La de soya, no la de palma" son dos productos: la coma cierra la mención
+	const tokens = raw.map(w => w.replace(/^[¿¡("]+|[.,;:!?)"]+$/g, '') || w);
+	const closes = (k: number) => /[.,;:!?]$/.test(raw[k]);
 	const out: ProductMention[] = [];
 	for (let i = 0; i < tokens.length; i++) {
 		if (!hintWords.some(h => fuzzyWordMatch(tokens[i], h))) continue;
 		const words = [tokens[i]];
 		let hasFamily = isFamilyWord(tokens[i]);
 		let j = i + 1;
-		for (; j < tokens.length && words.length < 8; j++) {
+		for (; j < tokens.length && words.length < 8 && !closes(j - 1); j++) {
 			const w = tokens[j];
 			if (MENTION_CONNECTORS.has(w)) continue;
 			if (/\d/.test(w) || MENTION_END.has(w) || w in NUMBER_WORDS) break;
@@ -242,6 +246,14 @@ export function productMentions(
 	}
 	return out;
 }
+
+/** true si el cliente lo nombró para descartarlo ("no la de palma", "no quiero la de palma"). */
+export const isRejectedMention = (m: ProductMention): boolean =>
+	/\b(no|ni)(\s+(quiero|es|era|de|del|la|el|los|las))*$/.test(m.before) &&
+	!/\bsino\b/.test(m.before);
+
+/** true si la mención trae el tipo de producto ("cera de soya"), no solo el detalle ("la de soya"). */
+export const namesFamily = (m: ProductMention): boolean => m.words.some(isFamilyWord);
 
 /** true si justo antes de nombrar el producto el cliente dijo esa cantidad ("10 kilos de"). */
 export function mentionHasAmount(

@@ -68,6 +68,8 @@ import {
 	withoutMeasures,
 	stockOfferWords,
 	productMentions,
+	isRejectedMention,
+	unsaidNameWords,
 	onlyNamesProduct,
 } from '../helpers/product-helpers';
 import { addToCart } from '../helpers/cart-helpers';
@@ -510,6 +512,12 @@ const stockQuestionText = (ss: StockShortage): string => {
 	return `${capitalized(ofProduct(ss.product.name))} solo me ${verb} ${amount}${more}${total ? ' en total' : ''}, ¿se ${pronoun} ${total ? 'dejo' : 'incluyo'}?`;
 };
 
+/** true si el texto del modelo da por hecho un cambio al pedido. */
+const claimsChange = (reply: string): boolean =>
+	/\b(hecho|(le|se|lo|la|los|las) (quite|sume|agregue|inclui|deje|cambie|anadi|actualice)|(he|ha) (quitado|sumado|agregado|incluido|cambiado|actualizado)|queda asi)\b/.test(
+		normalizeText(reply).replace(/\bno (le|se|lo|la|los|las) \w+/g, ''),
+	);
+
 /** El último mensaje de Gema, para no repetir la misma frase. */
 const lastReplyOf = (session: UserSession): string =>
 	session.lastBotMessage ??
@@ -719,6 +727,42 @@ export class IntentHandlerService {
 					{ action: 'new', product: listed[0].productHint, quantity: listed[0].quantity },
 				],
 			});
+		}
+
+		// "La de soya, no la de palma" a "¿cuál prefiere?": descartó una y eso elige la otra.
+		// El NLU lo volvía cambios sobre otros productos del pedido.
+		const asked = ctx.session.pendingChoiceQty ? (ctx.session.lastProductList ?? []) : [];
+		if (
+			asked.length > 1 &&
+			['edit_cart', 'multi_product_add', 'search_product'].includes(intent) &&
+			!ctx.text.includes('?')
+		) {
+			const family = normalizeText(asked[0].name).split(/\s+/)[0];
+			const targets = [
+				...(ctx.aiChanges ?? []).map(c => c.product ?? ''),
+				...(ctx.aiProductList ?? []).map(p => p.productHint),
+			];
+			const isNamed = (name: string, rejected: boolean) =>
+				productMentions(ctx.normalizedText, name).some(
+					m =>
+						isRejectedMention(m) === rejected &&
+						unsaidNameWords(name, []).some(w => m.words.some(s => fuzzyWordMatch(s, w))),
+				);
+			const left = asked.flatMap((p, i) => (isNamed(p.name, true) ? [] : [i + 1]));
+			if (
+				left.length === 1 &&
+				isNamed(asked[left[0] - 1].name, false) &&
+				targets.every(t => normalizeText(t).startsWith(family))
+			) {
+				return this.route('select_product', {
+					...ctx,
+					aiChanges: undefined,
+					aiProductList: undefined,
+					aiSelectionIndexes: left,
+					aiQuantity: undefined,
+					aiQuantities: undefined,
+				});
+			}
 		}
 
 		// "La de soya" a "¿cuál prefiere?": el NLU a veces lo busca de nuevo en vez de
@@ -2790,6 +2834,13 @@ export class IntentHandlerService {
 				))
 			)
 		) {
+			// Lo que rechazó deja de ser de lo que se habla: "2 ceras apf" después de decir
+			// que no a la de palma se tomaba como esa misma, sin preguntar cuál
+			if (session.pendingStockConfirmQty !== undefined) {
+				session.lastProductList = undefined;
+				session.selectedProduct = undefined;
+				session.selectedVariantName = undefined;
+			}
 			session.pendingStockConfirmQty = undefined;
 			session.pendingStockInCart = undefined;
 			session.pendingChoiceQty = null;
@@ -3302,6 +3353,9 @@ export class IntentHandlerService {
 						currency,
 						countryInfo,
 					);
+					if (result.unknownVariant) {
+						await this.switchToSibling(result, results, session, currency, countryInfo);
+					}
 				} else {
 					await this.recoverNewProductAdd(
 						result,
@@ -3598,18 +3652,20 @@ export class IntentHandlerService {
 				),
 		);
 		const changesMade = orderChanges(orderBefore, session.cart ?? [], fixedTotals);
+		// Lo que cambió lo dice el código, mirando el pedido. El modelo solo explica lo que
+		// no se pudo: con las dos cosas juntas confirmaba cambios que no se habían hecho.
 		const byCode =
-			changesMade.length > 0 &&
-			this.confirmsByCode(ctx) &&
-			!notesHaveIssue(editOutcomeNotes);
+			this.confirmsByCode(ctx) && !reconciledResults.some(r => r.capped);
 		const rawReply = !somethingToConfirm ? '' : byCode
-			? confirmChangesText({
+			? await this.changesAndIssuesText({
+					text,
 					changes: changesMade,
-					cart: session.cart ?? [],
+					issues: reconciledResults
+						.filter(r => !isBelow(r) && r.status !== 'applied')
+						.map(r => this.describeCartChangeResult(r)),
+					session,
 					currency,
-					recent: lastReplyOf(session),
-					below:
-						hasBelow || quoteStep === 'awaiting_cart_confirmation' ? [] : undefined,
+					asksBelow: hasBelow || quoteStep === 'awaiting_cart_confirmation',
 				})
 			: await this.openai
 			.generateReply({
@@ -3668,6 +3724,8 @@ export class IntentHandlerService {
 		if (session.pendingQuoteFlow?.step === 'awaiting_cart_confirmation') {
 			return editReply + '\n\n¿Quiere que le genere la cotización?';
 		}
+		// Sin cambios no se repiten los datos: se le dice qué no se pudo y sigue pendiente
+		if (byCode && changesMade.length === 0) return editReply;
 		if (session.pendingQuoteFlow?.step === 'awaiting_confirmation') {
 			return this.openai
 				.generateReply({
@@ -3697,6 +3755,39 @@ export class IntentHandlerService {
 				.catch(() => editReply);
 		}
 		return editReply;
+	};
+
+	/** Lo que cambió, por código, y lo que no se pudo, explicado por el modelo. */
+	private changesAndIssuesText = async (input: {
+		text: string;
+		changes: OrderChange[];
+		issues: string[];
+		session: UserSession;
+		currency: string;
+		/** Debajo va otra pregunta: ni cierre ni pregunta aquí */
+		asksBelow: boolean;
+	}): Promise<string> => {
+		const { text, changes, issues, session, currency, asksBelow } = input;
+		const unclear = 'Disculpe, no me quedó claro el cambio. ¿Qué le modifico?';
+		const written = issues.length
+			? await this.openai
+					.explainNotChanged({ userMessage: text, editOutcomeNotes: issues })
+					.catch(() => unclear)
+			: '';
+		const explained = claimsChange(written) ? unclear : written;
+		const issueText = asksBelow ? stripClosingQuestion(explained) : explained;
+		if (changes.length === 0) return issueText || (asksBelow ? '' : unclear);
+		const recent = lastReplyOf(session);
+		return confirmChangesText({
+			changes,
+			cart: session.cart ?? [],
+			currency,
+			recent,
+			below: [
+				issueText,
+				asksBelow || issueText.trim().endsWith('?') ? '' : orderClosing(recent),
+			],
+		});
 	};
 
 	/** Le dice que ya lleva todas las unidades que hay. No cambió nada: sin lista ni "Hecho". */
@@ -3776,6 +3867,37 @@ export class IntentHandlerService {
 		const items = changes.map(c =>
 			c.action === 'new' ? undefined : this.resolveCartItem(cart, c),
 		);
+		// "Quiero la de soya y no la de palma": si el cambio sobre la de palma no la quita,
+		// quedaban las dos
+		changes.forEach((c, i) => {
+			const item = items[i];
+			if (!item || c.action === 'remove') return;
+			const own = productMentions(ctx.normalizedText, item.productName).filter(
+				m => unsaidNameWords(item.productName, []).some(w => m.words.some(s => fuzzyWordMatch(s, w))),
+			);
+			const family = normalizeText(item.productName).split(/\s+/)[0];
+			const replaced = changes.some(
+				o => o.action === 'new' && normalizeText(o.product ?? '').startsWith(family),
+			);
+			if (!own.some(isRejectedMention)) return;
+			// O viene como un cambio del mismo ítem con el nombre del otro producto
+			const wanted =
+				c.action === 'set' &&
+				!!c.product &&
+				unsaidNameWords(c.product, normalizeText(item.productName).split(/[^a-z0-9]+/)).some(
+					w => ctx.normalizedText.split(/[^a-z0-9]+/).some(s => fuzzyWordMatch(s, w)),
+				);
+			if (!replaced && !wanted) return;
+			changes[i] = { action: 'remove', cartIndex: cart.indexOf(item) + 1, product: item.productName };
+			if (wanted) {
+				changes.push({
+					action: 'new',
+					product: c.product,
+					quantity: c.quantity ?? (c.weightText ? undefined : item.quantity),
+					weightText: c.weightText,
+				});
+			}
+		});
 		const names = await this.productSearchService.completeProductNames(
 			changes.map((c, i) => ({
 				target: items[i] ? cartItemLabel(items[i]!) : (c.product ?? ''),
@@ -4434,6 +4556,70 @@ export class IntentHandlerService {
 	};
 
 	/**
+	 * "La de soya, no la de palma": lo que parecía otra presentación es otro producto. Se
+	 * busca ANTES de quitar el que lleva; si no aparece o está agotado, el pedido no cambia.
+	 */
+	private switchToSibling = async (
+		result: CartChangeResult,
+		results: CartChangeResult[],
+		session: UserSession,
+		currency: string,
+		countryInfo: CountryContext | null,
+	): Promise<void> => {
+		const { item, change } = result;
+		if (!item || !result.unknownVariant) return;
+		const sibling = await this.productSearchService.findSiblingProduct(
+			item.productName,
+			result.unknownVariant,
+			countryInfo ?? session.lastCountryInfo ?? null,
+		);
+		if (!sibling) return;
+		const sameSize = sibling.products.every(p =>
+			p.variants.some(v => v.name === item.variantName),
+		);
+		const added: CartChangeResult = {
+			change: {
+				action: 'new',
+				product: sibling.name,
+				quantity: change.weightText ? undefined : (change.quantity ?? item.quantity),
+				weightText: change.weightText,
+				variant: sameSize ? item.variantName : undefined,
+				askWhich: sibling.products.length > 1 || undefined,
+			},
+			status: 'needs_search',
+		};
+		// Con la cantidad en el texto, "20 ml" se lee como el tamaño de cada una y no como el total
+		await this.recoverNewProductAdd(
+			added,
+			session,
+			currency,
+			countryInfo,
+			`${added.change.quantity ?? ''} ${sibling.name} ${added.change.variant ?? ''}`,
+		);
+		const found =
+			added.status === 'applied' ||
+			added.stockShortage ||
+			added.productChoice ||
+			added.presentationChoice ||
+			added.bulkUnavailable;
+		const idx = session.cart?.indexOf(item) ?? -1;
+		if (!found || idx < 0) return;
+		session.cart!.splice(idx, 1);
+		console.log(
+			`[WhatsApp Agent] Cart: "${result.unknownVariant}" is another product → ${cartItemLabel(item)} replaced by "${sibling.name}"`,
+		);
+		Object.assign(result, {
+			change: { action: 'remove', product: item.productName },
+			status: 'applied',
+			removed: true,
+			note: undefined,
+			unknownVariant: undefined,
+			requestedQuantity: undefined,
+		});
+		results.push(added);
+	};
+
+	/**
 	 * Cambia la presentación de un ítem del carrito: busca el producto en BD,
 	 * resuelve la variante pedida y reemplaza el ítem. Busca ANTES de borrar
 	 * para que el carrito quede intacto si la presentación no existe.
@@ -4514,6 +4700,7 @@ export class IntentHandlerService {
 		if (!resolved?.price) {
 			const options = product.variants.map(v => v.name).filter(Boolean);
 			result.status = 'no_op';
+			result.unknownVariant = variantText;
 			result.note =
 				`no existe la presentación "${variantText}" de ${item.productName}` +
 				(options.length > 0
@@ -6062,17 +6249,18 @@ export class IntentHandlerService {
 		}
 		const changesMade = orderChanges(cartSnapshot, session.cart);
 		if (
-			changesMade.length > 0 &&
 			this.confirmsByCode(ctx) &&
-			!notesHaveIssue(editOutcomeNotes)
+			!result.outOfStockDetails.some(p => p.currentStock > 0)
 		) {
-			return confirmChangesText({
+			const done = await this.changesAndIssuesText({
+				text: ctx.text,
 				changes: changesMade,
-				cart: session.cart,
+				issues: editOutcomeNotes.filter(n => n.startsWith('NO DISPONIBLE')),
+				session,
 				currency,
-				recent: lastReplyOf(session),
-				below: below.length > 0 ? below : undefined,
+				asksBelow: below.length > 0,
 			});
+			return [done, ...below].filter(Boolean).join('\n\n');
 		}
 		const doneOnly = [
 			...session.cart.flatMap(i => {

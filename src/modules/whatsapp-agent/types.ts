@@ -84,6 +84,8 @@ export interface CartChangeResult {
 	availableStock?: number;
 	/** true si el cambio requiere reemplazar el ítem por otra presentación (lo resuelve el handler) */
 	variantSwitch?: boolean;
+	/** La presentación que pidió y ese producto no tiene: puede ser otro producto ("la de soya") */
+	unknownVariant?: string;
 	/** true si el mensaje nombra productos pero ninguno corresponde al ítem resuelto (el NLU arrastró un ítem de otro turno) */
 	mentionMismatch?: boolean;
 	/** Nota para la respuesta al cliente (ej. peso no múltiplo de la presentación) */
