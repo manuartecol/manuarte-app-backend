@@ -1193,6 +1193,48 @@ export class OpenAIService {
 	};
 
 	/**
+	 * Si el cliente quiere `added` en lugar de `removed`, o son dos pedidos aparte: el NLU da
+	 * lo mismo para "cambie la avena por mango" y "quite la avena y agregue un mango", pero
+	 * solo en el primero hereda la cantidad, y no se quita nada si el nuevo no existe.
+	 */
+	isSwap = async (userMessage: string, removed: string, added: string): Promise<boolean> => {
+		try {
+			const response = await this.client.chat.completions.create({
+				model: 'gpt-4o-mini',
+				messages: [
+					{
+						role: 'system',
+						content:
+							'Un cliente escribe por WhatsApp sobre su pedido. Ya lleva A y en su mensaje pide B. Clasifica:\n' +
+							'- "cambio": quiere B en lugar de A. Ej: "cámbieme A por B", "quiero B y no A", "no era A, era B", "A mejor de B", "ya no quiero A, deme B", "en vez de A, B".\n' +
+							'- "aparte": da dos órdenes separadas, quitar A y además agregar B. Ej: "quite A y agregue B", "quíteme A y me agrega 2 de B".',
+					},
+					{ role: 'user', content: `A = ${removed}\nB = ${added}\nMensaje: ${userMessage}` },
+				],
+				temperature: 0,
+				response_format: {
+					type: 'json_schema',
+					json_schema: {
+						name: 'swap',
+						strict: true,
+						schema: {
+							type: 'object',
+							properties: { tipo: { type: 'string', enum: ['cambio', 'aparte'] } },
+							required: ['tipo'],
+							additionalProperties: false,
+						},
+					},
+				},
+			});
+			const raw = response.choices[0]?.message?.content ?? '{}';
+			return (JSON.parse(raw) as { tipo?: string }).tipo !== 'aparte';
+		} catch (err) {
+			console.error('[WhatsApp Agent] Could not tell a swap from two orders:', err);
+			return true;
+		}
+	};
+
+	/**
 	 * Explica lo que NO se pudo cambiar en el pedido. Va aparte de la confirmación, y sin
 	 * ver el pedido: con todo junto el modelo decía "Hecho" de cambios que no se hicieron.
 	 */
@@ -1944,6 +1986,11 @@ export class OpenAIService {
 								: 'Muestra la lista COMPLETA, numerada y en el MISMO orden, sin quitar ni agregar opciones, porque el cliente puede responder con el número. Cierra preguntando cuál prefiere, con una frase corta. ') +
 							'NO digas que agregaste o sumaste algo de esto, NO muestres resumen de pedido ni total, NO elijas por él ni recomiendes. ' +
 							'NO repitas la cantidad que pidió: ya la sabe.',
+					);
+				}
+				if (ctx.notFoundTerm) {
+					parts.push(
+						`\nCRÍTICO: el cliente pidió "${ctx.notFoundTerm}" y NO lo manejamos; lo de la lista es otra cosa. EMPIEZA diciéndoselo en una frase corta y natural ("No tengo ${ctx.notFoundTerm}, pero le puedo ofrecer estas:") y luego muestra la lista. NO digas que está agotado.`,
 					);
 				}
 				if (ctx.outOfStockProductName) {

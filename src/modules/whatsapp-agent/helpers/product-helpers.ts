@@ -132,6 +132,7 @@ const MENTION_END = new Set([
 	'y', 'e', 'o', 'ni', 'pero', 'mas', 'tambien', 'ademas', 'por', 'favor',
 	'porfavor', 'porfa', 'gracias', 'que', 'mejor', 'entonces', 'ahora', 'listo',
 	'no', 'sino', 'quiero', 'prefiero', 'quite', 'agregueme', 'deme', 'cambiela', 'cambielo',
+	'es', 'era', 'son', 'eran', 'me', 'se', 'le',
 ]);
 const isFamilyWord = (w: string): boolean =>
 	PRODUCT_FAMILY_WORDS.has(w) || PRODUCT_FAMILY_WORDS.has(stemTerm(w));
@@ -214,7 +215,8 @@ export function productMentions(
 		.split(/\s+/)
 		.filter(w => w.length > 2 && !MENTION_CONNECTORS.has(w) && !/\d/.test(w));
 	const raw = normalizedText.split(/\s+/).filter(Boolean);
-	// "La de soya, no la de palma" son dos productos: la coma cierra la mención
+	// "La de soya, no la de palma" son dos productos: los separa la coma, si viene, y
+	// "la de", que siempre abre otra referencia
 	const tokens = raw.map(w => w.replace(/^[¿¡("]+|[.,;:!?)"]+$/g, '') || w);
 	const closes = (k: number) => /[.,;:!?]$/.test(raw[k]);
 	const out: ProductMention[] = [];
@@ -225,6 +227,7 @@ export function productMentions(
 		let j = i + 1;
 		for (; j < tokens.length && words.length < 8 && !closes(j - 1); j++) {
 			const w = tokens[j];
+			if (/^(la|el|las|los)$/.test(w) && /^del?$/.test(tokens[j + 1] ?? '')) break;
 			if (MENTION_CONNECTORS.has(w)) continue;
 			if (/\d/.test(w) || MENTION_END.has(w) || w in NUMBER_WORDS) break;
 			// Otra palabra de familia abre otro producto, salvo "para jabón"
@@ -251,6 +254,25 @@ export function productMentions(
 export const isRejectedMention = (m: ProductMention): boolean =>
 	/\b(no|ni)(\s+(quiero|es|era|de|del|la|el|los|las))*$/.test(m.before) &&
 	!/\bsino\b/.test(m.before);
+
+/**
+ * true si el cliente dijo cuánto quiere de `product` ("3 de soya", "un bloque de soya"). El
+ * tamaño ("vainilla de 20 ml") y el artículo ("por una de vainilla") no son cantidad.
+ */
+export function statesAmountOf(normalizedText: string, product: string): boolean {
+	const own = unsaidNameWords(product, []);
+	const unit = '(?:bloques?|cajas?|bultos?|paquetes?|unidades|unidad|frascos?|kilos?|litros?|gramos?)';
+	const number = `(?:\\d+|${Object.keys(NUMBER_WORDS).filter(w => !/^una?$|^uno$/.test(w)).join('|')})`;
+	const before = new RegExp(`(?:^|\\s)(?:${number}(?:\\s+${unit})?|una?\\s+${unit})(?:\\s+(?:de|del|la|las|los|el))*$`);
+	return productMentions(normalizedText, product)
+		.filter(m => !isRejectedMention(m) && own.some(w => m.words.some(s => fuzzyWordMatch(s, w))))
+		.some(
+			m =>
+				before.test(m.before) ||
+				!!measureBeforeMention(m) ||
+				new RegExp(`^(?:que sean |son |pero |mejor |solo |solamente |nada mas )*${number}\\b(?!\\s?(?:ml|g|gr|grs|gramos|cc)\\b)`).test(m.after),
+		);
+}
 
 /** true si la mención trae el tipo de producto ("cera de soya"), no solo el detalle ("la de soya"). */
 export const namesFamily = (m: ProductMention): boolean => m.words.some(isFamilyWord);

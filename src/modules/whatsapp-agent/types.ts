@@ -64,6 +64,10 @@ export interface CartChange {
 	variant?: string;
 	/** Lo que dijo el cliente calza con varios productos: hay que preguntarle cuál */
 	askWhich?: boolean;
+	/** Este producto entra en lugar de ese ítem del pedido ("la de soya, no la de palma") */
+	replaces?: CartItem;
+	/** No lo nombró, pero lo descartó al decir lo único que lleva ("solo voy a llevar el mango") */
+	implied?: boolean;
 }
 
 /** Resultado de aplicar un CartChange. Permite que la respuesta al cliente refleje lo que realmente pasó. */

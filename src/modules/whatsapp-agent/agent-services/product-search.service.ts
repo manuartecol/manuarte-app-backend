@@ -1069,10 +1069,9 @@ export class ProductSearchService {
 		detail: string,
 		countryInfo: { currency: string; stockIds: string[] } | null,
 	): Promise<{ name: string; products: ProductListEntry[] } | null> => {
-		if (/\d/.test(detail) || presentationFormKeyword(detail)) return null;
 		const words = normalizeText(detail)
 			.split(/[^a-z0-9]+/)
-			.filter(w => w.length > 3);
+			.filter(w => w.length > 2 && !/\d/.test(w));
 		if (words.length === 0) return null;
 		const family = normalizeText(productName).split(/\s+/)[0];
 		const phrase = [...new Set([family, ...words])].join(' ');

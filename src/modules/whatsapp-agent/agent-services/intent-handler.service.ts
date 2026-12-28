@@ -70,6 +70,7 @@ import {
 	productMentions,
 	isRejectedMention,
 	unsaidNameWords,
+	statesAmountOf,
 	onlyNamesProduct,
 } from '../helpers/product-helpers';
 import { addToCart } from '../helpers/cart-helpers';
@@ -289,6 +290,8 @@ export type IntentContext = {
 	isFirstInteraction: boolean;
 	hasActiveList: boolean;
 	aiSearchQuery?: string;
+	/** Producto que pidió agregar y no se encontró: si lo que sale es otra cosa, hay que decirlo */
+	askedToAdd?: string;
 	aiSelectionIndexes?: number[];
 	aiVariantHint?: string;
 	aiQuantity?: number;
@@ -1754,7 +1757,11 @@ export class IntentHandlerService {
 					productNotFound,
 					notFoundTerm: productNotFound
 						? (aiSearchQuery ?? text)
-						: undefined,
+						: ctx.askedToAdd &&
+							  !result.outOfStockProductName &&
+							  !result.products.some(p => matchesRequestedProduct(ctx.askedToAdd!, p.name))
+							? ctx.askedToAdd
+							: undefined,
 					// Historial: necesario para que el modelo VARÍE la redacción (frase de
 					// agotado, introducción de lista, pregunta de cierre) entre turnos.
 					lastBotMessage: session.lastBotMessage,
@@ -3095,6 +3102,8 @@ export class IntentHandlerService {
 
 		if (aiChanges?.length) {
 			await this.restoreRequestedNames(ctx, session.cart ?? [], aiChanges);
+			await this.linkSwaps(ctx, session.cart ?? [], aiChanges);
+			this.markImpliedRemovals(ctx, session.cart ?? [], aiChanges);
 		}
 
 		// Ambigüedad de presentación en una corrección por peso: "que sean 10 kilos"
@@ -3346,6 +3355,8 @@ export class IntentHandlerService {
 							ctx.normalizedText,
 						);
 					}
+				} else if (result.change.replaces) {
+					await this.applySwap(result, results, session, currency, countryInfo, ctx.normalizedText);
 				} else if (result.variantSwitch) {
 					await this.recoverVariantSwitch(
 						result,
@@ -3555,6 +3566,7 @@ export class IntentHandlerService {
 				return this.handleIntentSearchProduct({
 					...ctx,
 					aiSearchQuery: failedNewAdd.change.product,
+					askedToAdd: failedNewAdd.change.product,
 				});
 			}
 		}
@@ -3582,8 +3594,15 @@ export class IntentHandlerService {
 			const others = results
 				.filter(o => o !== r)
 				.map(o => o.itemLabel ?? o.change.product ?? '');
+			// "Una de unicornio" comparte "cera" con otra, pero es otro producto: callarlo dejaba
+			// al cliente creyendo que se le entendió
+			const namesOther = unsaidNameWords(
+				r.change.product!,
+				normalizeText([...others, ...(session.cart ?? []).map(cartItemLabel)].join(' ')).split(/\s+/),
+			).some(w => ctx.normalizedText.split(/[^a-z0-9]+/).some(s => s.length > 2 && fuzzyWordMatch(s, w)));
 			if (
 				inCart &&
+				!namesOther &&
 				isDuplicateMention(ctx.normalizedText, r.change.product!, others)
 			) {
 				console.log(
@@ -3867,39 +3886,12 @@ export class IntentHandlerService {
 		const items = changes.map(c =>
 			c.action === 'new' ? undefined : this.resolveCartItem(cart, c),
 		);
-		// "Quiero la de soya y no la de palma": si el cambio sobre la de palma no la quita,
-		// quedaban las dos
-		changes.forEach((c, i) => {
-			const item = items[i];
-			if (!item || c.action === 'remove') return;
-			const own = productMentions(ctx.normalizedText, item.productName).filter(
-				m => unsaidNameWords(item.productName, []).some(w => m.words.some(s => fuzzyWordMatch(s, w))),
-			);
-			const family = normalizeText(item.productName).split(/\s+/)[0];
-			const replaced = changes.some(
-				o => o.action === 'new' && normalizeText(o.product ?? '').startsWith(family),
-			);
-			if (!own.some(isRejectedMention)) return;
-			// O viene como un cambio del mismo ítem con el nombre del otro producto
-			const wanted =
-				c.action === 'set' &&
-				!!c.product &&
-				unsaidNameWords(c.product, normalizeText(item.productName).split(/[^a-z0-9]+/)).some(
-					w => ctx.normalizedText.split(/[^a-z0-9]+/).some(s => fuzzyWordMatch(s, w)),
-				);
-			if (!replaced && !wanted) return;
-			changes[i] = { action: 'remove', cartIndex: cart.indexOf(item) + 1, product: item.productName };
-			if (wanted) {
-				changes.push({
-					action: 'new',
-					product: c.product,
-					quantity: c.quantity ?? (c.weightText ? undefined : item.quantity),
-					weightText: c.weightText,
-				});
-			}
-		});
+		this.readSwaps(ctx, cart, changes, items);
+		// Lo que se cambia por otro sigue ocupando su mención en el mensaje
+		const replaced = changes.flatMap(c => (c.replaces ? [c.replaces] : []));
 		const names = await this.productSearchService.completeProductNames(
-			changes.map((c, i) => ({
+			[
+				...changes.map((c, i) => ({
 				target: items[i] ? cartItemLabel(items[i]!) : (c.product ?? ''),
 				quantity: c.quantity,
 				measureText: c.weightText,
@@ -3909,12 +3901,18 @@ export class IntentHandlerService {
 						((c.action === 'set' || c.action === 'increase') &&
 							(c.quantity !== undefined || !!c.weightText))),
 				adds: !!c.product && (c.action === 'new' || c.action === 'increase'),
-			})),
+				})),
+				...replaced.map(item => ({
+					target: cartItemLabel(item),
+					fixable: false,
+					adds: false,
+				})),
+			],
 			ctx.normalizedText,
 			ctx.countryInfo ?? ctx.session.lastCountryInfo ?? null,
 			ctx.session,
 		);
-		names.forEach(({ name, askWhich, measure, amount }, i) => {
+		names.slice(0, changes.length).forEach(({ name, askWhich, measure, amount }, i) => {
 			if (lostAmount(amount, changes[i].quantity, changes[i].weightText ?? changes[i].variant)) {
 				changes[i] = {
 					...changes[i],
@@ -3932,6 +3930,9 @@ export class IntentHandlerService {
 			}
 			if (!name) return;
 			const c = changes[i];
+			// Lo que sale del pedido no puede ser lo que entra en su lugar
+			const leaves = [...replaced, ...items.filter((_, k) => changes[k].action === 'remove')];
+			if (c.action === 'new' && leaves.some(l => l?.productName === name)) return;
 			if (askWhich) {
 				changes[i] = {
 					...c,
@@ -3957,6 +3958,135 @@ export class IntentHandlerService {
 	};
 
 	/**
+	 * El NLU expresa "cambie X por Y" de varias formas: un cambio de X con el nombre de Y, o
+	 * un cambio vacío de X y aparte Y nuevo. Aquí se vuelven una sola: Y nuevo que reemplaza
+	 * a X. La de quitar X y agregar Y la resuelve `linkSwaps`, ya con los nombres corregidos.
+	 */
+	private readSwaps = (
+		ctx: IntentContext,
+		cart: CartItem[],
+		changes: CartChange[],
+		items: Array<CartItem | undefined>,
+	): void => {
+		const said = ctx.normalizedText.split(/[^a-z0-9]+/).filter(Boolean);
+		const isSaid = (w: string) => said.some(s => fuzzyWordMatch(s, w));
+		for (let i = 0; i < changes.length; i++) {
+			const c = changes[i];
+			const item = items[i];
+			if (!item || c.action !== 'set') continue;
+			const own = unsaidNameWords(item.productName, []);
+			const rejected = productMentions(ctx.normalizedText, item.productName).some(
+				m => isRejectedMention(m) && own.some(w => m.words.some(s => fuzzyWordMatch(s, w))),
+			);
+			const isOther =
+				!!c.product &&
+				unsaidNameWords(c.product, normalizeText(cartItemLabel(item)).split(/[^a-z0-9]+/)).some(isSaid) &&
+				!cart.some(o => o !== item && allHintWordsMatch(c.product!, cartItemLabel(o)));
+			// "10 kilos de cera de moldes" apuntando a la de vaso es otro producto que se
+			// agrega, no un cambio: ahí la cantidad la dijo para ese producto
+			if (isOther && (rejected || !statesAmountOf(ctx.normalizedText, c.product!))) {
+				changes[i] = { ...c, action: 'new', cartIndex: undefined, replaces: item };
+				items[i] = undefined;
+				const dup = changes.findIndex((o, k) => o.action === 'remove' && items[k] === item);
+				if (dup >= 0) {
+					changes.splice(dup, 1);
+					items.splice(dup, 1);
+					if (dup <= i) i--;
+				}
+				continue;
+			}
+			const isEmpty = c.quantity === undefined && !c.weightText && !c.variant;
+			const family = normalizeText(item.productName).split(/\s+/)[0];
+			const hasOther = changes.some(
+				o => o.action === 'new' && normalizeText(o.product ?? '').startsWith(family),
+			);
+			if (hasOther && (rejected || isEmpty)) {
+				changes[i] = { action: 'remove', cartIndex: cart.indexOf(item) + 1, product: item.productName };
+			}
+		}
+	};
+
+	/** "Solo voy a llevar el mango": lo que quita no lo nombra, pero nombra todo lo que deja. */
+	private markImpliedRemovals = (
+		ctx: IntentContext,
+		cart: CartItem[],
+		changes: CartChange[],
+	): void => {
+		if (!changes.length || changes.some(c => c.action !== 'remove')) return;
+		const words = significantTextWords(ctx.normalizedText);
+		const removed = changes.map(c => this.resolveCartItem(cart, c));
+		const kept = cart.filter(i => !removed.includes(i));
+		const said = ctx.normalizedText.split(/[^a-z0-9]+/).filter(Boolean);
+		// "Deje solo la cera de vaso": "cera" no cuenta como nombrar la de soya
+		const isNamed = (i: CartItem) =>
+			unsaidNameWords(i.productName, []).some(w => said.some(s => fuzzyWordMatch(s, w)));
+		if (
+			kept.length > 0 &&
+			kept.every(i => itemMentionedInText(words, cartItemLabel(i))) &&
+			removed.every(i => i && !isNamed(i))
+		) {
+			changes.forEach(c => (c.implied = true));
+		}
+	};
+
+	/**
+	 * Completa los cambios de un producto por otro: une "quitar X" con "agregar Y" si el
+	 * cliente quiere Y en lugar de X, y le da a Y la cantidad y el tamaño de X si no dijo
+	 * otros (el NLU ponía 1).
+	 */
+	private linkSwaps = async (
+		ctx: IntentContext,
+		cart: CartItem[],
+		changes: CartChange[],
+	): Promise<void> => {
+		const country = ctx.countryInfo ?? ctx.session.lastCountryInfo ?? null;
+		const removes = changes.filter(c => c.action === 'remove');
+		const adds = changes.filter(c => c.action === 'new' && c.product && !c.replaces);
+		const target = removes.length === 1 ? this.resolveCartItem(cart, removes[0]) : undefined;
+		if (target && adds.length === 1) {
+			const [add] = adds;
+			const family = normalizeText(target.productName).split(/\s+/)[0];
+			const sameFamily =
+				normalizeText(add.product!).startsWith(family) ||
+				!!(await this.productSearchService.findSiblingProduct(
+					target.productName,
+					add.product!,
+					country,
+				));
+			if (
+				sameFamily &&
+				(await this.openai.isSwap(ctx.text, spokenName(target.productName), spokenName(add.product!)))
+			) {
+				add.replaces = target;
+				changes.splice(changes.indexOf(removes[0]), 1);
+			}
+		}
+		const onlyChange = changes.length === 1;
+		const saidNumbers = withoutMeasures(ctx.normalizedText).split(/\s+/);
+		for (const c of changes) {
+			if (!c.replaces) continue;
+			// Con un solo cambio, el número del mensaje es de ese cambio ("... pero solo 1")
+			const isStated =
+				statesAmountOf(ctx.normalizedText, c.product ?? '') ||
+				(onlyChange && c.quantity !== undefined && saidNumbers.includes(String(c.quantity)));
+			if (isStated) continue;
+			const sibling = await this.productSearchService.findSiblingProduct(
+				c.replaces.productName,
+				c.product ?? '',
+				country,
+			);
+			const size = c.replaces.variantName;
+			const hasSize = !!sibling?.products.every(p => p.variants.some(v => v.name === size));
+			c.quantity = c.replaces.quantity;
+			c.weightText = undefined;
+			// "Por vainilla de 100 g": el tamaño sí lo dijo
+			const saidSize =
+				!!c.variant && ctx.normalizedText.replace(/\s/g, '').includes(normalizeText(c.variant).replace(/\s/g, ''));
+			if (!saidSize) c.variant = hasSize ? size : undefined;
+		}
+	};
+
+	/**
 	 * Aplica un cambio del NLU al carrito y devuelve el resultado real.
 	 * Los casos esperables (ítem no encontrado, sin stock, peso no múltiplo)
 	 * no lanzan: viajan en status/note para que la respuesta los refleje.
@@ -3974,7 +4104,7 @@ export class IntentHandlerService {
 
 		// ── new: producto que no está en el carrito ──
 		if (change.action === 'new') {
-			if (change.askWhich) return { change, status: 'needs_search' };
+			if (change.askWhich || change.replaces) return { change, status: 'needs_search' };
 			// Identidad estricta: solo es "el mismo producto" si TODAS las palabras
 			// del hint coinciden (evita que "aceite de coco" matchee otro aceite)
 			const sameProduct = this.findBestCartItemMatch(
@@ -4063,6 +4193,7 @@ export class IntentHandlerService {
 		// No mutar; el handler intenta interpretar el producto realmente pedido.
 		const textWords = significantTextWords(normalizedText);
 		if (
+			!change.implied &&
 			!itemMentionedInText(textWords, itemLabel) &&
 			textNamesAnyProduct(
 				textWords,
@@ -4498,7 +4629,11 @@ export class IntentHandlerService {
 		}
 
 		// Varios productos o presentaciones posibles: el handler pregunta cuál
-		if (validAdded.length === 0 && outcome.productChoices.length > 0) {
+		if (
+			validAdded.length === 0 &&
+			outcome.productChoices.length > 0 &&
+			outcome.productChoices[0].options.some(o => matchesRequestedProduct(change.product!, o.name))
+		) {
 			result.productChoice = outcome.productChoices[0];
 			result.status = 'no_op';
 			result.note = `hay varias opciones de ${change.product}; pregunta cuál quiere`;
@@ -4555,10 +4690,7 @@ export class IntentHandlerService {
 		}
 	};
 
-	/**
-	 * "La de soya, no la de palma": lo que parecía otra presentación es otro producto. Se
-	 * busca ANTES de quitar el que lleva; si no aparece o está agotado, el pedido no cambia.
-	 */
+	/** "La cera quiero la de soya": lo que parecía otra presentación puede ser otro producto. */
 	private switchToSibling = async (
 		result: CartChangeResult,
 		results: CartChangeResult[],
@@ -4566,57 +4698,98 @@ export class IntentHandlerService {
 		currency: string,
 		countryInfo: CountryContext | null,
 	): Promise<void> => {
-		const { item, change } = result;
-		if (!item || !result.unknownVariant) return;
+		const { item, change, unknownVariant } = result;
+		if (!item || !unknownVariant) return;
+		if (/\d/.test(unknownVariant) || presentationFormKeyword(unknownVariant)) return;
+		const family = item.productName.split(/\s+/)[0];
 		const sibling = await this.productSearchService.findSiblingProduct(
 			item.productName,
-			result.unknownVariant,
+			unknownVariant,
 			countryInfo ?? session.lastCountryInfo ?? null,
 		);
-		if (!sibling) return;
-		const sameSize = sibling.products.every(p =>
+		const sameSize = !!sibling?.products.every(p =>
 			p.variants.some(v => v.name === item.variantName),
 		);
-		const added: CartChangeResult = {
+		Object.assign(result, {
 			change: {
 				action: 'new',
-				product: sibling.name,
+				product: sibling?.name ?? `${family} de ${unknownVariant}`,
 				quantity: change.weightText ? undefined : (change.quantity ?? item.quantity),
 				weightText: change.weightText,
 				variant: sameSize ? item.variantName : undefined,
-				askWhich: sibling.products.length > 1 || undefined,
+				askWhich: (sibling?.products.length ?? 0) > 1 || undefined,
+				replaces: item,
 			},
 			status: 'needs_search',
-		};
-		// Con la cantidad en el texto, "20 ml" se lee como el tamaño de cada una y no como el total
+			note: undefined,
+			variantSwitch: undefined,
+			unknownVariant: undefined,
+			requestedQuantity: undefined,
+			oldQuantity: undefined,
+			item: undefined,
+			itemLabel: undefined,
+		});
+		await this.applySwap(result, results, session, currency, countryInfo);
+	};
+
+	/**
+	 * Cambia un producto del pedido por otro. Busca ANTES de quitar el que lleva: si el nuevo
+	 * no existe o está agotado, el pedido no cambia y se le dice.
+	 */
+	private applySwap = async (
+		result: CartChangeResult,
+		results: CartChangeResult[],
+		session: UserSession,
+		currency: string,
+		countryInfo: CountryContext | null,
+		normalizedText?: string,
+	): Promise<void> => {
+		const { change } = result;
+		const old = change.replaces!;
+		const oldQuantity = old.quantity;
 		await this.recoverNewProductAdd(
-			added,
+			result,
 			session,
 			currency,
 			countryInfo,
-			`${added.change.quantity ?? ''} ${sibling.name} ${added.change.variant ?? ''}`,
+			// Con la cantidad en el texto, "20 ml" se lee como el tamaño de cada una y no como el total
+			`${normalizedText ?? ''} ${change.quantity ?? ''} ${change.product} ${change.variant ?? ''}`,
 		);
+		// Si la búsqueda dio el mismo que se iba a cambiar, no hubo cambio
+		const isSame = result.item === old || old.quantity !== oldQuantity;
+		if (isSame) {
+			old.quantity = oldQuantity;
+			result.item = undefined;
+			result.status = 'no_op';
+		}
 		const found =
-			added.status === 'applied' ||
-			added.stockShortage ||
-			added.productChoice ||
-			added.presentationChoice ||
-			added.bulkUnavailable;
-		const idx = session.cart?.indexOf(item) ?? -1;
-		if (!found || idx < 0) return;
-		session.cart!.splice(idx, 1);
-		console.log(
-			`[WhatsApp Agent] Cart: "${result.unknownVariant}" is another product → ${cartItemLabel(item)} replaced by "${sibling.name}"`,
-		);
-		Object.assign(result, {
-			change: { action: 'remove', product: item.productName },
-			status: 'applied',
-			removed: true,
-			note: undefined,
-			unknownVariant: undefined,
-			requestedQuantity: undefined,
-		});
-		results.push(added);
+			result.status === 'applied' ||
+			result.stockShortage ||
+			result.productChoice ||
+			result.presentationChoice ||
+			result.bulkUnavailable;
+		const idx = session.cart?.indexOf(old) ?? -1;
+		if (found) {
+			if (idx < 0) return;
+			session.cart!.splice(idx, 1);
+			console.log(
+				`[WhatsApp Agent] Cart: ${cartItemLabel(old)} replaced by "${result.itemLabel ?? change.product}"`,
+			);
+			results.push({
+				change: { action: 'remove', product: old.productName },
+				status: 'applied',
+				item: old,
+				itemLabel: cartItemLabel(old),
+				oldQuantity: old.quantity,
+				removed: true,
+			});
+			return;
+		}
+		// Agotado: el handler busca alternativas; el que llevaba sigue en el pedido
+		if (result.availableStock !== undefined || result.noMoreStock) return;
+		result.status = 'no_op';
+		result.itemLabel = undefined;
+		result.note = `no manejamos "${spokenName(change.product ?? '')}". ${spokenName(old.productName)} sigue en el pedido igual que antes; pregunta si la deja o prefiere otra`;
 	};
 
 	/**
