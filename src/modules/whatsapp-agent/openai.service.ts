@@ -1193,6 +1193,55 @@ export class OpenAIService {
 	};
 
 	/**
+	 * Si lo que el cliente escribió con la tienda cerrada sigue en pie con su primer
+	 * mensaje al abrir ("¿entonces?", "y también 2 de avena") o lo dejó atrás ("ya no
+	 * la necesito", otra pregunta distinta).
+	 */
+	continuesOffHours = async (
+		offHoursTexts: string[],
+		newMessage: string,
+	): Promise<boolean> => {
+		try {
+			const response = await this.client.chat.completions.create({
+				model: 'gpt-4o-mini',
+				messages: [
+					{
+						role: 'system',
+						content:
+							'Un cliente le escribió por WhatsApp a una tienda cuando estaba cerrada y nadie le ha respondido. Hoy escribe de nuevo. Clasifica el mensaje de hoy:\n' +
+							'- "sigue": todavía espera respuesta a lo de antes. Saluda, insiste, pregunta si lo vieron o agrega algo más. Ej: "buenos días", "¿entonces?", "hola, ¿me ayuda?", "y también 2 fragancias", "¿sí hay?".\n' +
+							'- "ajusta": quiere lo mismo de antes en otra cantidad o tamaño, sin nombrar otro producto. Ej: "mejor que sean 4", "solo 1 kilo", "no, mejor 8".\n' +
+							'- "cambia": lo de antes ya no hay que atenderlo. Lo descarta, lo reemplaza por OTRO producto que nombra o ya lo resolvió. Ej: "ya no, gracias", "mejor deme otra cosa", "ya lo compré en otro lado", "ya no necesito eso, ¿tiene X?".',
+					},
+					{
+						role: 'user',
+						content: `Antes: ${offHoursTexts.join(' / ')}\nHoy: ${newMessage}`,
+					},
+				],
+				temperature: 0,
+				response_format: {
+					type: 'json_schema',
+					json_schema: {
+						name: 'off_hours_follow_up',
+						strict: true,
+						schema: {
+							type: 'object',
+							properties: { tipo: { type: 'string', enum: ['sigue', 'ajusta', 'cambia'] } },
+							required: ['tipo'],
+							additionalProperties: false,
+						},
+					},
+				},
+			});
+			const raw = response.choices[0]?.message?.content ?? '{}';
+			return (JSON.parse(raw) as { tipo?: string }).tipo !== 'cambia';
+		} catch (err) {
+			console.error('[WhatsApp Agent] Could not relate off-hours messages:', err);
+			return true;
+		}
+	};
+
+	/**
 	 * Si el cliente quiere `added` en lugar de `removed`, o son dos pedidos aparte: el NLU da
 	 * lo mismo para "cambie la avena por mango" y "quite la avena y agregue un mango", pero
 	 * solo en el primero hereda la cantidad, y no se quita nada si el nuevo no existe.

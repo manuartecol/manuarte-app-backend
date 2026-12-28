@@ -7,7 +7,7 @@ import { CountryService } from './country.service';
 import { AiStateService } from './ai-state.service';
 import { BillingService } from '../../billing/service';
 import { BillingStatus, PaymentMethod } from '../../billing/types';
-import { isWithinOfficeHours } from '../utils';
+import { isStaffAvailable } from '../utils';
 import { UserSession } from '../types';
 import { StockItemModel } from '../../stock-item/model';
 import { ProductVariantModel } from '../../product-variant/model';
@@ -16,7 +16,7 @@ type SendReplyFn = (
 	to: string,
 	botPhoneNumberId: string,
 	text: string,
-) => Promise<void>;
+) => Promise<unknown>;
 
 export class MediaHandlerService {
 	constructor(
@@ -257,7 +257,7 @@ export class MediaHandlerService {
 		await saveSession(botPhoneNumberId, phoneNumber, session);
 
 		// Sin citar el horario: en un festivo o un domingo se contradiría.
-		const offHoursNote = !isWithinOfficeHours(line?.isoCode)
+		const offHoursNote = !isStaffAvailable(line?.isoCode)
 			? '\n\n⏰ En este momento nuestro equipo no está disponible, pero recibirá su pedido y le contactará apenas vuelva a atender.'
 			: '';
 

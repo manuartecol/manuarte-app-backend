@@ -101,6 +101,8 @@ export const ENV = {
 		process.env.WHATSAPP_LINE_CO_AI_ALLOWLIST_ENABLED || 'true',
 	WHATSAPP_LINE_CO_TEMPLATES_ENABLED:
 		process.env.WHATSAPP_LINE_CO_TEMPLATES_ENABLED || 'true',
+	WHATSAPP_LINE_CO_AI_OFFICE_HOURS_ONLY:
+		process.env.WHATSAPP_LINE_CO_AI_OFFICE_HOURS_ONLY || 'false',
 	WHATSAPP_LINE_EC_PHONE_NUMBER_ID:
 		process.env.WHATSAPP_LINE_EC_PHONE_NUMBER_ID ?? '',
 	WHATSAPP_LINE_EC_BUSINESS_PHONE:
@@ -112,6 +114,8 @@ export const ENV = {
 		process.env.WHATSAPP_LINE_EC_AI_ALLOWLIST_ENABLED || 'true',
 	WHATSAPP_LINE_EC_TEMPLATES_ENABLED:
 		process.env.WHATSAPP_LINE_EC_TEMPLATES_ENABLED || 'true',
+	WHATSAPP_LINE_EC_AI_OFFICE_HOURS_ONLY:
+		process.env.WHATSAPP_LINE_EC_AI_OFFICE_HOURS_ONLY || 'false',
 
 	// ── Agente Gema: comportamiento ──────────────────────────────────────────
 	// Duración de la pausa de IA tras una intervención humana. Se renueva con

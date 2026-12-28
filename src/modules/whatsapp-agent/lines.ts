@@ -27,6 +27,8 @@ export interface WhatsAppLine {
 	 * (131042), así que el vendedor creería que el PDF llegó.
 	 */
 	templatesEnabled: boolean;
+	/** Gema solo atiende con la tienda abierta; cerrada, envía un único aviso. */
+	officeHoursOnly: boolean;
 	/**
 	 * Números internos a los que la IA nunca responde, sea cual sea el modo:
 	 * el de cualquier línea registrada y los de tienda que reciben las copias
@@ -44,6 +46,7 @@ const buildLine = (
 	allowlistEnabled: string,
 	allowlist: string,
 	templatesEnabled: string,
+	officeHoursOnly: string,
 ): Omit<WhatsAppLine, 'denylist'> => ({
 	isoCode,
 	phoneNumberId: phoneNumberId.trim(),
@@ -54,6 +57,11 @@ const buildLine = (
 	allowlistEnabled: allowlistEnabled !== 'false',
 	allowlist: parsePhoneList(allowlist),
 	templatesEnabled: templatesEnabled !== 'false',
+	// Solo se apaga con un "no" claro: un valor mal escrito no debe dejar a Gema
+	// atendiendo de noche sin nadie pendiente.
+	officeHoursOnly: !['', 'false', '0', 'no', 'off'].includes(
+		officeHoursOnly.trim().toLowerCase(),
+	),
 });
 
 const CONFIGURED_LINES: Omit<WhatsAppLine, 'denylist'>[] = [
@@ -65,6 +73,7 @@ const CONFIGURED_LINES: Omit<WhatsAppLine, 'denylist'>[] = [
 		ENV.WHATSAPP_LINE_CO_AI_ALLOWLIST_ENABLED,
 		ENV.WHATSAPP_LINE_CO_AI_ALLOWLIST,
 		ENV.WHATSAPP_LINE_CO_TEMPLATES_ENABLED,
+		ENV.WHATSAPP_LINE_CO_AI_OFFICE_HOURS_ONLY,
 	),
 	buildLine(
 		'EC',
@@ -74,6 +83,7 @@ const CONFIGURED_LINES: Omit<WhatsAppLine, 'denylist'>[] = [
 		ENV.WHATSAPP_LINE_EC_AI_ALLOWLIST_ENABLED,
 		ENV.WHATSAPP_LINE_EC_AI_ALLOWLIST,
 		ENV.WHATSAPP_LINE_EC_TEMPLATES_ENABLED,
+		ENV.WHATSAPP_LINE_EC_AI_OFFICE_HOURS_ONLY,
 	),
 ];
 
@@ -151,6 +161,7 @@ export const logRegisteredLines = () => {
 				`businessPhone=${line.businessPhone}, shop=${line.shopSlug}, ` +
 				`allowlist=${line.allowlistEnabled ? `${line.allowlist.length} number(s)` : 'disabled'}, ` +
 				`templates=${line.templatesEnabled ? 'on' : 'off (PDFs outside 24 h go through the documents number)'}, ` +
+				`hours=${line.officeHoursOnly ? 'office hours only' : '24/7'}, ` +
 				`denylist=${line.denylist.join(', ')}`,
 		);
 	}

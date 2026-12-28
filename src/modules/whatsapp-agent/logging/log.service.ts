@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import {
 	WhatsAppMessageLogModel,
 	MessageSource,
@@ -16,8 +17,15 @@ export class WhatsAppLogService {
 	): Promise<boolean> {
 		// Acotado a la línea: un cliente con historial en Colombia sigue siendo
 		// una primera interacción cuando escribe por primera vez a Ecuador.
+		// Lo que escribió con la tienda cerrada no cuenta: Gema no le respondió y
+		// todavía no se ha presentado.
 		const count = await WhatsAppMessageLogModel.count({
-			where: { phoneNumber, botPhoneNumberId, direction: 'inbound' },
+			where: {
+				phoneNumber,
+				botPhoneNumberId,
+				direction: 'inbound',
+				intent: { [Op.or]: [null, { [Op.ne]: 'skipped:off_hours' }] },
+			},
 		});
 		return count > 0;
 	}
@@ -40,6 +48,46 @@ export class WhatsAppLogService {
 			attributes: ['createdDate'],
 		});
 		return (row?.get('createdDate') as Date | undefined) ?? null;
+	}
+
+	/**
+	 * Lo que el cliente escribió con la tienda cerrada y nadie ha respondido, en
+	 * orden. El aviso automático no cuenta como respuesta. Se acota a 4 días, el
+	 * cierre más largo posible (Semana Santa), y a los mensajes más recientes.
+	 */
+	async getUnansweredOffHoursTexts(
+		phoneNumber: string,
+		botPhoneNumberId: string,
+	): Promise<string[]> {
+		const since = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+		const lastReply = await WhatsAppMessageLogModel.findOne({
+			where: {
+				phoneNumber,
+				botPhoneNumberId,
+				direction: 'outbound',
+				createdDate: { [Op.gt]: since },
+				intent: { [Op.or]: [null, { [Op.ne]: 'off_hours_notice' }] },
+			},
+			order: [['createdDate', 'DESC']],
+			attributes: ['createdDate'],
+		});
+		const rows = await WhatsAppMessageLogModel.findAll({
+			where: {
+				phoneNumber,
+				botPhoneNumberId,
+				direction: 'inbound',
+				intent: 'skipped:off_hours',
+				createdDate: {
+					[Op.gt]: (lastReply?.get('createdDate') as Date | undefined) ?? since,
+				},
+				// Sin texto solo queda una etiqueta: "[audio]", "[image]"
+				text: { [Op.notLike]: '[%]' },
+			},
+			order: [['createdDate', 'DESC']],
+			attributes: ['text'],
+			limit: 5,
+		});
+		return rows.map(row => row.get('text') as string).reverse();
 	}
 
 	async logMessage(data: {

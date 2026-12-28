@@ -9,7 +9,10 @@ import { ProductSearchService } from './agent-services/product-search.service';
 import { FlowsService } from './agent-services/flows.service';
 import {
 	AiUnavailableError,
+	isStaffAvailable,
+	isWithinClosingGrace,
 	isWithinOfficeHours,
+	nextOpening,
 	nextOpeningPhrase,
 	normalizeText,
 	truncateText,
@@ -30,6 +33,7 @@ import {
 	WHATSAPP_API_TIMEOUT_MS,
 	BUFFER_WAIT_MS,
 	REPLY_DELAY_MS,
+	STAFF_IDLE_MINUTES,
 	CONVERSATION_HISTORY_MAX_TURNS,
 	CONVERSATION_HISTORY_MESSAGE_MAX_CHARS,
 } from './constants';
@@ -57,7 +61,10 @@ import {
 	isPresentationQuestion,
 	statesQuantityBesidesSelection,
 } from './helpers/product-helpers';
-import { AiStateService } from './agent-services/ai-state.service';
+import {
+	AiStateService,
+	OffHoursNoticeKind,
+} from './agent-services/ai-state.service';
 import { isAiAllowed, normalizePhone } from './helpers/phone-access';
 import {
 	getLineByPhoneNumberId,
@@ -73,6 +80,19 @@ import {
 } from './agent-services/intent-handler.service';
 import { RagDocService } from '../rag-docs/service';
 import { RagDocModel } from '../rag-docs/model';
+
+/**
+ * Contenido que Gema no sabe leer (hoy se ignora) pero que sí es un cliente
+ * escribiendo: con la tienda cerrada también recibe el aviso.
+ */
+const UNREADABLE_CONTENT = new Set([
+	'audio',
+	'video',
+	'sticker',
+	'location',
+	'contacts',
+	'order',
+]);
 
 /** Intenciones con que el cliente deja la pregunta de opciones y sigue con otra cosa. */
 const MOVES_ON_FROM_CHOICE = new Set([
@@ -144,12 +164,12 @@ export class WhatsAppAgentService {
 	): string => {
 		const isoCode = getLineByPhoneNumberId(botPhoneNumberId)?.isoCode;
 		let body: string;
-		if (isWithinOfficeHours(isoCode)) {
+		if (isStaffAvailable(isoCode)) {
 			body = 'en un momento le atendemos.';
 		} else {
 			const when = nextOpeningPhrase(isoCode);
 			body = when
-				? `le atendemos ${when}.`
+				? `le atendemos ${when}` // ya termina en punto: "8 a. m."
 				: 'le atendemos apenas abramos.';
 		}
 		return session.customerHonorific
@@ -217,7 +237,7 @@ export class WhatsAppAgentService {
 	};
 
 	private offHoursHandoffNote = (botPhoneNumberId: string): string =>
-		isWithinOfficeHours(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
+		isStaffAvailable(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
 			? ''
 			: '\n\n⏰ En este momento nuestro equipo no está disponible, pero verá su mensaje y le responderá apenas vuelva a atender.';
 
@@ -567,7 +587,12 @@ export class WhatsAppAgentService {
 				? ('document' as const)
 				: null;
 
-		if (!text && !mediaId) {
+		const isClosed = await this.isClosedFor(line, phoneNumber);
+		const isUnreadable = !text && !mediaId;
+		if (
+			isUnreadable &&
+			!(isClosed && UNREADABLE_CONTENT.has(message?.type ?? ''))
+		) {
 			console.warn('[WhatsApp Agent] Event without text or media, ignoring.');
 			return;
 		}
@@ -603,7 +628,15 @@ export class WhatsAppAgentService {
 		// como historial pero NO se encola: al expirar la pausa no debe
 		// procesarse retrospectivamente, solo un mensaje nuevo posterior
 		// reactiva la IA.
-		if (await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber)) {
+		const pause = await this.aiStateService.getPause(botPhoneNumberId, phoneNumber);
+		// Con la tienda cerrada, un vendedor que ya no escribe no va a contestar: el
+		// cliente recibe el aviso en vez de silencio. Un pago ya tuvo el suyo.
+		const isStaffGone =
+			isClosed &&
+			!isWithinClosingGrace(line.isoCode) &&
+			pause?.reason !== 'receipt_review' &&
+			Date.now() - (pause?.lastHumanAt ?? 0) > STAFF_IDLE_MINUTES * 60_000;
+		if (pause && !isStaffGone) {
 			console.log(
 				`[WhatsApp Agent] Conversation with ${phoneNumber} is handled by a human, skipping AI.`,
 			);
@@ -613,6 +646,33 @@ export class WhatsAppAgentService {
 				text ?? `[${mediaType ?? 'media'}]`,
 				'skipped:paused',
 				messageId,
+			);
+			return;
+		}
+
+		// Va después de la pausa: si lo atiende un vendedor, no recibe el aviso.
+		if (isClosed) {
+			const session = await getSession(botPhoneNumberId, phoneNumber);
+			const step = session.pendingPurchaseFlow?.step;
+			const isReceipt =
+				!!mediaId &&
+				(step === 'awaiting_receipt' || step === 'awaiting_payment_confirmation');
+			this.logInbound(
+				line,
+				phoneNumber,
+				isReceipt
+					? '[Comprobante de pago por revisar]'
+					: (text ?? `[${message?.type ?? 'media'}]`),
+				'skipped:off_hours',
+				messageId,
+			);
+			this.sendOffHoursNotice(
+				line,
+				phoneNumber,
+				isReceipt ? 'receipt' : 'general',
+				!!pause || !!session.conversationHistory?.length,
+			).catch(err =>
+				console.error('[WhatsApp Agent] Error sending off-hours notice:', err),
 			);
 			return;
 		}
@@ -849,6 +909,92 @@ export class WhatsAppAgentService {
 				? '+57'
 				: null;
 
+	/**
+	 * Si Gema no debe atender a este cliente ahora por estar la tienda cerrada.
+	 * Durante `CLOSING_GRACE_MINUTES` tras el cierre sigue con quien ya venía
+	 * conversando, para no cortarle la compra a la mitad. A cualquier hora, si
+	 * Gema tiene un mensaje suyo por responder, el siguiente es del mismo turno.
+	 */
+	private isClosedFor = async (
+		line: WhatsAppLine,
+		phoneNumber: string,
+	): Promise<boolean> => {
+		if (!line.officeHoursOnly || isWithinOfficeHours(line.isoCode)) return false;
+
+		const key = this.conversationKey(line.phoneNumberId, phoneNumber);
+		if (this.messageBuffer.has(key) || this.processingQueue.has(key)) return false;
+		if (!isWithinClosingGrace(line.isoCode)) return true;
+
+		const session = await getSession(line.phoneNumberId, phoneNumber);
+		const isOngoing =
+			!!session.conversationHistory?.length ||
+			!!session.pendingPurchaseFlow ||
+			!!session.pendingQuoteFlow;
+		return !isOngoing;
+	};
+
+	/**
+	 * Aviso de tienda cerrada: uno de cada tipo por cliente hasta la próxima
+	 * apertura. Tras un comprobante, la conversación queda para un vendedor: al
+	 * abrir, la sesión ya venció y Gema no sabría de qué pago le hablan.
+	 */
+	private sendOffHoursNotice = async (
+		line: WhatsAppLine,
+		phoneNumber: string,
+		kind: OffHoursNoticeKind,
+		isOngoing: boolean,
+	): Promise<void> => {
+		const opening = nextOpening(line.isoCode);
+		const ttlSeconds = opening
+			? Math.max(60, Math.ceil((opening.at.getTime() - Date.now()) / 1000))
+			: 24 * 60 * 60;
+		const isFirst = await this.aiStateService.claimOffHoursNotice(
+			line.phoneNumberId,
+			phoneNumber,
+			kind,
+			ttlSeconds,
+		);
+		if (!isFirst) return;
+
+		// La frase de apertura ya termina en punto: "mañana desde las 8 a. m."
+		const when = opening?.phrase ?? 'apenas abramos.';
+		const notice =
+			kind === 'receipt'
+				? `Recibimos su comprobante, gracias. Ahora estamos cerrados, así que le confirmamos el pago ${when}`
+				: (isOngoing ? '' : 'Hola, gracias por escribirnos. ') +
+					`Ahora estamos cerrados, pero recibimos su mensaje y le respondemos ${when}`;
+		const isSent = await this.sendReply(
+			phoneNumber,
+			line.phoneNumberId,
+			notice,
+			true,
+		);
+		if (!isSent) {
+			await this.aiStateService.releaseOffHoursNotice(
+				line.phoneNumberId,
+				phoneNumber,
+				kind,
+			);
+			return;
+		}
+		if (kind === 'receipt') {
+			await this.aiStateService.pause(
+				line.phoneNumberId,
+				phoneNumber,
+				'receipt_review',
+				ttlSeconds + ENV.WHATSAPP_AI_PAUSE_TTL_SECONDS,
+			);
+		}
+		await this.logService.logMessage({
+			phoneNumber,
+			botPhoneNumberId: line.phoneNumberId,
+			direction: 'outbound',
+			text: notice,
+			intent: 'off_hours_notice',
+			countryPrefix: this.countryPrefixOf(phoneNumber),
+		});
+	};
+
 	private logInbound = (
 		line: WhatsAppLine,
 		phoneNumber: string,
@@ -971,15 +1117,35 @@ export class WhatsAppAgentService {
 	private doProcessAndReply = async (
 		phoneNumber: string,
 		botPhoneNumberId: string,
-		text: string,
+		receivedText: string,
 	) => {
-		const normalizedText = normalizeText(text);
-
 		// Read session first so we can reuse cached countryInfo
 		const session: UserSession = await getSession(botPhoneNumberId, phoneNumber);
 
 		// Use cached country info from session if available — avoids a DB query on every message
 		const line = getLineByPhoneNumberId(botPhoneNumberId);
+		// Lo que escribió con la tienda cerrada se atiende junto con este mensaje,
+		// como si lo hubiera enviado en varias partes. Sin esto, a un "¿entonces?"
+		// de la mañana Gema no sabría qué pidió anoche. Al log va solo lo recibido.
+		const offHoursTexts =
+			line?.officeHoursOnly && !session.lastActivityAt
+				? await this.logService
+						.getUnansweredOffHoursTexts(phoneNumber, botPhoneNumberId)
+						.catch(err => {
+							console.error(
+								'[WhatsApp Agent] Could not load off-hours messages:',
+								err,
+							);
+							return [];
+						})
+				: [];
+		const isFollowUp =
+			offHoursTexts.length > 0 &&
+			(await this.openai.continuesOffHours(offHoursTexts, receivedText));
+		const text = isFollowUp
+			? [...offHoursTexts, receivedText].join('\n')
+			: receivedText;
+		const normalizedText = normalizeText(text);
 		const countryInfo =
 			session.lastCountryInfo ??
 			(line ? await this.countryService.resolveForLine(line) : null);
@@ -994,7 +1160,7 @@ export class WhatsAppAgentService {
 					phoneNumber,
 					botPhoneNumberId,
 					direction: 'inbound',
-					text,
+					text: receivedText,
 					intent: flowIntent,
 					countryPrefix,
 				})
@@ -1426,7 +1592,7 @@ export class WhatsAppAgentService {
 				phoneNumber,
 				botPhoneNumberId,
 				session,
-				text,
+				receivedText,
 				new AiUnavailableError('nlu', err),
 			);
 			return;
@@ -1476,7 +1642,7 @@ export class WhatsAppAgentService {
 				phoneNumber,
 				botPhoneNumberId,
 				direction: 'inbound',
-				text,
+				text: receivedText,
 				intent,
 				countryPrefix,
 			})
@@ -1560,7 +1726,7 @@ export class WhatsAppAgentService {
 				phoneNumber,
 				botPhoneNumberId,
 				session,
-				text,
+				receivedText,
 				err,
 			);
 			return;
@@ -1707,17 +1873,22 @@ export class WhatsAppAgentService {
 		to: string,
 		botPhoneNumberId: string,
 		replyText: string,
-	) => {
+		/** El aviso de tienda cerrada sale aunque un vendedor la tenga en pausa. */
+		ignorePause = false,
+	): Promise<boolean> => {
 		// Último punto de control antes de salir. El turno puede tardar más de
 		// 15 s (debounce + LLM + REPLY_DELAY_MS), de sobra para que un empleado
 		// conteste mientras se procesa: sin esta comprobación la IA respondería
 		// encima de la persona. Cubre también los interceptores de flujo, que
 		// envían por su cuenta.
-		if (await this.aiStateService.isPaused(botPhoneNumberId, to)) {
+		if (
+			!ignorePause &&
+			(await this.aiStateService.isPaused(botPhoneNumberId, to))
+		) {
 			console.log(
 				`[WhatsApp Agent] Reply to ${to} suppressed: a human took over mid-turn.`,
 			);
-			return;
+			return false;
 		}
 
 		if (!ENV.WHATSAPP_ACCESS_TOKEN) {
@@ -1732,7 +1903,7 @@ export class WhatsAppAgentService {
 				.catch(e =>
 					console.error('[WhatsApp Agent] Failed to save error log:', e),
 				);
-			return;
+			return false;
 		}
 
 		try {
@@ -1760,6 +1931,7 @@ export class WhatsAppAgentService {
 				response.data?.messages?.[0]?.id ?? null,
 			);
 			console.log(`[WhatsApp Agent] Reply sent to ${to}`);
+			return true;
 		} catch (error) {
 			if (error instanceof AxiosError) {
 				if (error.code === 'ECONNABORTED') {
@@ -1806,6 +1978,7 @@ export class WhatsAppAgentService {
 						console.error('[WhatsApp Agent] Failed to save error log:', e),
 					);
 			}
+			return false;
 		}
 	};
 }

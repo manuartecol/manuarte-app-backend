@@ -19,7 +19,15 @@ const SELF_SEND_TTL_SECONDS = 60 * 60;
  * afirmaría que hubo un mensaje humano que nunca existió.
  */
 /** `ai_unavailable`: el modelo falló y la conversación pasó al equipo. */
-export type PauseReason = 'human_reply' | 'customer_request' | 'ai_unavailable';
+/** `receipt_review`: pagó con la tienda cerrada y un vendedor debe revisarlo. */
+export type PauseReason =
+	| 'human_reply'
+	| 'customer_request'
+	| 'ai_unavailable'
+	| 'receipt_review';
+
+/** Un pago merece su propio aviso aunque el cliente ya haya recibido el general. */
+export type OffHoursNoticeKind = 'general' | 'receipt';
 
 export interface PauseRecord {
 	/** Momento en que empezó esta pausa. */
@@ -90,11 +98,46 @@ export class AiStateService {
 		return (await redis.exists(`wa:self-send:${messageId}`)) === 1;
 	};
 
+	private offHoursNoticeKey = (
+		phoneNumberId: string,
+		customerPhone: string,
+		kind: OffHoursNoticeKind,
+	): string =>
+		`wa:off-hours-notice:${kind}:${phoneNumberId}:${normalizePhone(customerPhone)}`;
+
+	/**
+	 * Reserva el aviso de tienda cerrada para este cliente hasta la próxima
+	 * apertura. Devuelve false si ya se le envió en este periodo.
+	 */
+	claimOffHoursNotice = async (
+		phoneNumberId: string,
+		customerPhone: string,
+		kind: OffHoursNoticeKind,
+		ttlSeconds: number,
+	): Promise<boolean> =>
+		(await redis.set(
+			this.offHoursNoticeKey(phoneNumberId, customerPhone, kind),
+			'1',
+			'EX',
+			ttlSeconds,
+			'NX',
+		)) === 'OK';
+
+	/** El aviso no salió: el próximo mensaje del cliente lo vuelve a intentar. */
+	releaseOffHoursNotice = async (
+		phoneNumberId: string,
+		customerPhone: string,
+		kind: OffHoursNoticeKind,
+	): Promise<void> => {
+		await redis.del(this.offHoursNoticeKey(phoneNumberId, customerPhone, kind));
+	};
+
 	/** Crea o renueva la pausa. Cada señal nueva reinicia el TTL. */
 	pause = async (
 		phoneNumberId: string,
 		customerPhone: string,
 		reason: PauseReason = 'human_reply',
+		ttlSeconds: number = ENV.WHATSAPP_AI_PAUSE_TTL_SECONDS,
 	): Promise<void> => {
 		const key = this.pauseKey(phoneNumberId, customerPhone);
 		const now = Date.now();
@@ -108,7 +151,7 @@ export class AiStateService {
 			key,
 			JSON.stringify(record),
 			'EX',
-			ENV.WHATSAPP_AI_PAUSE_TTL_SECONDS,
+			ttlSeconds,
 		);
 	};
 
@@ -122,6 +165,14 @@ export class AiStateService {
 		customerPhone: string,
 	): Promise<boolean> =>
 		(await redis.del(this.pauseKey(phoneNumberId, customerPhone))) === 1;
+
+	getPause = async (
+		phoneNumberId: string,
+		customerPhone: string,
+	): Promise<PauseRecord | null> => {
+		const raw = await redis.get(this.pauseKey(phoneNumberId, customerPhone));
+		return raw ? (JSON.parse(raw) as PauseRecord) : null;
+	};
 
 	isPaused = async (
 		phoneNumberId: string,

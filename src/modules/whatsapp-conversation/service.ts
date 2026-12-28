@@ -54,7 +54,8 @@ const NOT_A_HUMAN_REPLY = `('test_command:resume', 'human_document')`;
  * (líneas y tiendas que reciben copia de los PDF).
  *
  * El último mensaje y el estado se toman de toda la conversación, no solo del
- * rango: interesa saber si el cliente sigue esperando hoy.
+ * rango: interesa saber si el cliente sigue esperando hoy. El aviso de tienda
+ * cerrada no cuenta como respuesta: el cliente sigue esperando a un vendedor.
  *
  * Orden de los estados: primero el cliente sin responder, porque es lo único
  * que hay que atender ya; luego Gema no activa, para que la semana 1 (solo en
@@ -72,7 +73,9 @@ const conversationsSql = (hasInternal: boolean) => `
 			"botPhoneNumberId",
 			"phoneNumber",
 			COUNT(*) FILTER (WHERE direction = 'inbound')::int AS "customerCount",
-			COUNT(*) FILTER (WHERE source = 'ai')::int AS "aiCount",
+			COUNT(*) FILTER (
+				WHERE source = 'ai' AND COALESCE(intent, '') <> 'off_hours_notice'
+			)::int AS "aiCount",
 			COUNT(*) FILTER (
 				WHERE source = 'human' AND COALESCE(intent, '') NOT IN ${NOT_A_HUMAN_REPLY}
 			)::int AS "humanCount",
@@ -133,6 +136,7 @@ const conversationsSql = (hasInternal: boolean) => `
 			FROM whatsapp_message_log m
 			WHERE m."botPhoneNumberId" = c."botPhoneNumberId"
 				AND m."phoneNumber" = c."phoneNumber"
+				AND COALESCE(m.intent, '') <> 'off_hours_notice'
 			ORDER BY m."createdDate" DESC
 			LIMIT 1
 		) last

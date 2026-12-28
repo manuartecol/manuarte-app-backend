@@ -2,6 +2,7 @@ import { formatInTimeZone, fromZonedTime, toZonedTime } from 'date-fns-tz';
 import {
 	CO_HOLIDAYS,
 	CO_HOLIDAYS_COVERED_UNTIL,
+	CLOSING_GRACE_MINUTES,
 	OFFICE_HOURS,
 } from './constants';
 import type { LineIsoCode } from './lines';
@@ -246,6 +247,24 @@ export function isWithinOfficeHours(
 	return !!range && minutes >= range.open && minutes < range.close;
 }
 
+/** Rato tras el cierre en que el encargado suele seguir en la tienda. */
+export const isWithinClosingGrace = (
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): boolean =>
+	!isWithinOfficeHours(isoCode, date) &&
+	isWithinOfficeHours(
+		isoCode,
+		new Date(date.getTime() - CLOSING_GRACE_MINUTES * 60_000),
+	);
+
+/** Si hay alguien en la tienda: horario de atención más el rato tras el cierre. */
+export const isStaffAvailable = (
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): boolean =>
+	isWithinOfficeHours(isoCode, date) || isWithinClosingGrace(isoCode, date);
+
 /**
  * Corta un texto a `max` unidades sin partir un emoji. `slice` cuenta unidades
  * UTF-16 y un emoji como 📸 ocupa dos: cortarlo deja medio par suelto, que hace
@@ -298,16 +317,15 @@ const formatOpeningTime = (minutes: number): string => {
 };
 
 /**
- * Cuándo vuelve a abrir la tienda de la línea, en palabras: "hoy desde las
- * 8 a. m.", "mañana desde las 9 a. m." o "el lunes desde las 8 a. m.". Usa el
- * mismo horario y festivos que `isWithinOfficeHours()`. Devuelve null si la
- * próxima apertura queda a más de 4 días (no pasa con el horario actual, pero
- * así un error en la tabla nunca le promete al cliente una fecha absurda).
+ * Próxima apertura de la tienda de la línea, con el mismo horario y festivos que
+ * `isWithinOfficeHours()`. Devuelve null si queda a más de 4 días (no pasa con
+ * el horario actual, pero así un error en la tabla nunca le promete al cliente
+ * una fecha absurda).
  */
-export function nextOpeningPhrase(
+export function nextOpening(
 	isoCode: LineIsoCode = 'CO',
 	date: Date = new Date(),
-): string | null {
+): { at: Date; phrase: string } | null {
 	const hours = OFFICE_HOURS[isoCode] ?? OFFICE_HOURS.CO;
 	const todayYmd = formatInTimeZone(date, hours.timeZone, 'yyyy-MM-dd');
 	// Mediodía local de hoy: sumar días desde ahí nunca cae en la fecha vecina.
@@ -336,10 +354,22 @@ export function nextOpeningPhrase(
 				: offset === 1
 					? 'mañana'
 					: `el ${WEEKDAY_NAMES[weekday]}`;
-		return `${when} desde las ${formatOpeningTime(range.open)}`;
+		return {
+			at: opening,
+			phrase: `${when} desde las ${formatOpeningTime(range.open)}`,
+		};
 	}
 	return null;
 }
+
+/**
+ * Cuándo vuelve a abrir la tienda, en palabras: "hoy desde las 8 a. m.",
+ * "mañana desde las 9 a. m." o "el lunes desde las 8 a. m.".
+ */
+export const nextOpeningPhrase = (
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): string | null => nextOpening(isoCode, date)?.phrase ?? null;
 
 /**
  * Una de varias redacciones de un mismo mensaje fijo, al azar. Un texto que

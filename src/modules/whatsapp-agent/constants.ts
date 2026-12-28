@@ -30,6 +30,19 @@ export const OFFICE_HOURS = {
 } as const;
 
 /**
+ * Con el modo solo en horario, minutos tras el cierre en los que Gema termina
+ * las conversaciones que ya tenía abiertas: el encargado suele seguir en la
+ * tienda. Quien escriba por primera vez en ese rato recibe el aviso de cerrado.
+ */
+export const CLOSING_GRACE_MINUTES = 30;
+
+/**
+ * Con la tienda cerrada, minutos sin escribir tras los cuales se entiende que el
+ * vendedor ya no está en la conversación y el cliente debe recibir el aviso.
+ */
+export const STAFF_IDLE_MINUTES = 30;
+
+/**
  * Festivos de Colombia (Ley 51 de 1983, "Ley Emiliani"), en fecha de Bogotá.
  * La tienda de Barranquilla no abre en festivo: `isWithinOfficeHours()` los
  * trata como domingo en la línea de Colombia. Es una tabla fija para no depender de una librería por 20 fechas.
