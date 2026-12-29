@@ -324,7 +324,6 @@ export type IntentContext = {
 	answeredStockOffer?: boolean;
 	/** Intención secundaria detectada en el mismo mensaje (multi-intent). El handler primario puede usarla para enriquecer la respuesta. */
 	secondaryIntent?: import('../openai.service').NLUIntent;
-	isFirstEverInteraction?: boolean;
 	knownCustomerName?: string;
 	/** true cuando el cliente es nuevo y aún no tenemos su nombre/ciudad: el cierre debe pedirlos. */
 	awaitingNameAndCity?: boolean;
@@ -960,7 +959,6 @@ export class IntentHandlerService {
 				.generateReply({
 					userMessage: ctx.text,
 					isFirstInteraction: ctx.isFirstInteraction,
-					isFirstEverInteraction: ctx.isFirstEverInteraction,
 					knownCustomerName: ctx.knownCustomerName,
 					askNameAndCity: ctx.awaitingNameAndCity,
 					lastBotMessage: ctx.session.lastBotMessage,
@@ -1676,8 +1674,7 @@ export class IntentHandlerService {
 			const stockExceeded =
 				autoAddedStockExceededNote !== undefined ||
 				autoAddedRequestedQty !== undefined;
-			// Cliente conocido: saludo cálido de apertura ("Sr. X, con gusto"). No pasamos
-			// isFirstEverInteraction a propósito: la rama deseada es la de saludo cálido.
+			// Cliente conocido: saludo cálido de apertura ("Sr. X, con gusto").
 			const firstTurnGreetingCtx = {
 				isFirstInteraction,
 				knownCustomerName: ctx.knownCustomerName,
@@ -1748,7 +1745,6 @@ export class IntentHandlerService {
 					products: result.products.length > 0 ? result.products : undefined,
 					hasMoreProducts: result.remainingProducts.length > 0,
 					isFirstInteraction,
-					isFirstEverInteraction: ctx.isFirstEverInteraction,
 					knownCustomerName: ctx.knownCustomerName,
 					askNameAndCity: ctx.awaitingNameAndCity,
 					currency,
@@ -2117,7 +2113,6 @@ export class IntentHandlerService {
 				knownCustomerName,
 				// Primer mensaje (ej. "¿esto es Manuarte?"): saludar cordialmente al inicio.
 				isFirstInteraction: ctx.isFirstInteraction,
-				isFirstEverInteraction: ctx.isFirstEverInteraction,
 				askNameAndCity: ctx.awaitingNameAndCity,
 				lastBotMessage: session.lastBotMessage,
 				conversationHistory: session.conversationHistory,
@@ -2649,7 +2644,6 @@ export class IntentHandlerService {
 				userMessage: text,
 				intent: 'general_question',
 				isFirstInteraction,
-				isFirstEverInteraction: ctx.isFirstEverInteraction,
 				knownCustomerName: ctx.knownCustomerName,
 				askNameAndCity: ctx.awaitingNameAndCity,
 				ragContext,

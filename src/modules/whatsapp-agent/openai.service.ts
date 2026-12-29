@@ -680,8 +680,6 @@ export interface OpenAIContext {
 	quoteSerialNumber?: string;
 	/** Aviso de productos sin stock suficiente para incluir en el mensaje antes de la pregunta de confirmación */
 	outOfStockNote?: string;
-	/** true si el número nunca ha interactuado con el bot según los logs */
-	isFirstEverInteraction?: boolean;
 	/** Nombre completo del cliente registrado en BD (solo cuando es una persona, no empresa) */
 	knownCustomerName?: string;
 	/** true cuando el cliente es nuevo (no tenemos sus datos): el cierre debe pedir
@@ -1594,55 +1592,28 @@ export class OpenAIService {
 			greetingClean.split(/\s+/).every(w => GREETING_TOKENS.has(w));
 
 		if (ctx.isFirstInteraction) {
-			if (ctx.isFirstEverInteraction && ctx.knownCustomerName) {
-				// Primer contacto real: cliente existe en BD
-				if (ctx.products && ctx.products.length > 0) {
-					parts.push(
-						`\nEs la primera vez que este cliente escribe al bot. Su nombre en el sistema es "${ctx.knownCustomerName}". Si ese nombre parece un nombre de persona (no de empresa), preséntate como Gema y salúdalo usando ÚNICAMENTE su PRIMER NOMBRE (no el apellido) con el honorífico apropiado (Sr./Sra.) en UNA línea breve, luego muestra los productos directamente. Por ejemplo, si el nombre es "Carlos Hernandez", escribe "Sr. Carlos", NO "Sr. Hernandez". Si parece nombre de empresa, preséntate como Gema sin usar el nombre. ${greetingRule} Usa siempre "usted" (nunca "tú"). No hagas el saludo y los productos como bloques separados.`,
-					);
-				} else {
-					parts.push(
-						`\nEs la primera vez que este cliente escribe al bot. Su nombre en el sistema es "${ctx.knownCustomerName}". Si ese nombre parece un nombre de persona (no de empresa), preséntate como Gema y salúdalo usando ÚNICAMENTE su PRIMER NOMBRE (no el apellido) con el honorífico apropiado (Sr./Sra.) de forma natural y breve. Por ejemplo, si el nombre es "Carlos Hernandez", escribe "Sr. Carlos", NO "Sr. Hernandez". Si parece nombre de empresa, preséntate como Gema sin usar el nombre. ${greetingRule} Usa siempre "usted" (nunca "tú"). No menciones productos ni el giro de la tienda. El mensaje debe terminar EXACTAMENTE con esta pregunta, copiada literal: "${welcomeQuestion}". NO la cambies por otra variante y NO añadas NADA después de la pregunta.`,
-					);
-				}
-			} else if (ctx.isFirstEverInteraction) {
-				// Primer contacto real: cliente desconocido
-				if (ctx.products && ctx.products.length > 0) {
-					parts.push(
-						'\nEs la primera vez que este cliente escribe al bot. Respóndele en un ÚNICO mensaje: empieza con una presentación muy breve de una sola línea (solo tu nombre, sin detalles de productos ni de la tienda), muestra los productos directamente, y al final agrega de forma natural: "Por cierto, ¿me dice su nombre y desde dónde nos escribe?". Usa siempre "usted" (nunca "tú"). No hagas el saludo y los productos como bloques separados.',
-					);
-				} else if (isGenericGreeting) {
-					parts.push(
-						'\nEs la primera vez que este cliente escribe y su mensaje es solo un saludo. Respóndele con un saludo breve según la hora del día ("Buenas tardes", "Buenos días", etc.) y pregunta directamente: "¿Cuál es su nombre y desde dónde nos escribe?". No ofrezcas ayuda todavía. Mensaje MUY CORTO. Usa siempre "usted" (nunca "tú").',
-					);
-				} else {
-					parts.push(
-						`\nEs la primera vez que este cliente escribe. ${firstTurnOpener()} Responde su consulta de forma natural. NUNCA preguntes nombre ni ciudad al INICIO (eso va al final). Usa siempre "usted" (nunca "tú").`,
-					);
-				}
+			// Primer mensaje de la conversación. Si además es el primero que recibe de
+			// Gema, el código agrega la presentación después (ver introduceGema)
+			if (ctx.products && ctx.products.length > 0) {
+				parts.push(
+					ctx.knownCustomerName
+						? `\nEs el PRIMER mensaje de la conversación. Su nombre en el sistema es "${ctx.knownCustomerName}". Respóndele en un ÚNICO mensaje: ${firstTurnOpener(ctx.knownCustomerName)} A continuación muestra los productos, en el mismo mensaje. Usa siempre "usted" (nunca "tú").`
+						: `\nEl cliente es nuevo y no tenemos sus datos. Respóndele en un ÚNICO mensaje: ${firstTurnOpener()} A continuación muestra los productos, en el mismo mensaje. Usa siempre "usted" (nunca "tú").`,
+				);
+			} else if (isGenericGreeting) {
+				// Solo saludo, sin pregunta concreta
+				parts.push(
+					ctx.knownCustomerName
+						? `\nEs el PRIMER mensaje de la conversación y el cliente solo envió un saludo. Su nombre en el sistema es "${ctx.knownCustomerName}". Salúdalo de forma natural y breve sin presentarte como Gema. Si parece un nombre de persona (no de empresa), salúdalo usando ÚNICAMENTE su PRIMER NOMBRE (no el apellido) con el honorífico apropiado (Sr./Sra.). Por ejemplo, si el nombre es "Carlos Hernandez", escribe "Sr. Carlos", NO "Sr. Hernandez". ${greetingRule} Termina EXACTAMENTE con esta pregunta de bienvenida, copiada literal: "${welcomeQuestion}". NO la cambies por otra variante. Usa siempre "usted" (nunca "tú").`
+						: '\nEs el PRIMER mensaje de la conversación y el cliente solo envió un saludo; no tenemos sus datos. Salúdalo de forma natural y breve sin presentarte como Gema. Después del saludo pregunta, copiado literal: "¿Me regala su nombre y desde qué ciudad nos escribe?". TERMINA AHÍ. No añadas "¿En qué le puedo ayudar?" ni ninguna otra pregunta adicional. Mensaje MUY CORTO. Usa siempre "usted" (nunca "tú").',
+				);
 			} else {
-				// Sesión Redis expirada, pero cliente ya conoce el bot
-				if (ctx.products && ctx.products.length > 0) {
-					parts.push(
-						ctx.knownCustomerName
-							? `\nEl cliente ya ha hablado antes con el bot pero su sesión expiró. Su nombre en el sistema es "${ctx.knownCustomerName}". Respóndele en un ÚNICO mensaje: ${firstTurnOpener(ctx.knownCustomerName)} A continuación muestra los productos, en el mismo mensaje. Usa siempre "usted" (nunca "tú").`
-							: `\nEl cliente es nuevo y no tenemos sus datos. Respóndele en un ÚNICO mensaje: ${firstTurnOpener()} A continuación muestra los productos, en el mismo mensaje. Usa siempre "usted" (nunca "tú").`,
-					);
-				} else if (isGenericGreeting) {
-					// Solo saludo, sin pregunta concreta
-					parts.push(
-						ctx.knownCustomerName
-							? `\nEl cliente ya ha hablado antes con el bot pero su sesión expiró y solo envió un saludo. Su nombre en el sistema es "${ctx.knownCustomerName}". Salúdalo de forma natural y breve sin presentarte como Gema nuevamente. Si parece un nombre de persona (no de empresa), salúdalo usando ÚNICAMENTE su PRIMER NOMBRE (no el apellido) con el honorífico apropiado (Sr./Sra.). Por ejemplo, si el nombre es "Carlos Hernandez", escribe "Sr. Carlos", NO "Sr. Hernandez". ${greetingRule} Termina EXACTAMENTE con esta pregunta de bienvenida, copiada literal: "${welcomeQuestion}". NO la cambies por otra variante. Usa siempre "usted" (nunca "tú").`
-							: '\nEl cliente ya ha hablado antes con el bot pero su sesión expiró y solo envió un saludo; no tenemos sus datos. Salúdalo de forma natural y breve sin presentarte como Gema nuevamente. Pregúntale su nombre y la ciudad desde donde nos escribe. TERMINA AHÍ. No añadas "¿En qué le puedo ayudar?" ni ninguna otra pregunta adicional. Mensaje MUY CORTO. Usa siempre "usted" (nunca "tú").',
-					);
-				} else {
-					// El cliente tiene una pregunta o solicitud concreta
-					parts.push(
-						ctx.knownCustomerName
-							? `\nEl cliente ya ha hablado antes con el bot pero su sesión expiró. Su nombre en el sistema es "${ctx.knownCustomerName}". PROHIBIDO preguntar el nombre o la ciudad — ya están registrados en el sistema. Es el PRIMER mensaje y el cliente fue directo a su consulta/pedido. ${firstTurnOpener(ctx.knownCustomerName)} Justo después responde directamente lo que pidió, en el mismo mensaje (sin bloques separados). No añadas preguntas que no correspondan a la consulta. Usa siempre "usted" (nunca "tú").`
-							: `\nEl cliente es nuevo y no tenemos sus datos. Es el PRIMER mensaje y fue directo a su consulta/pedido. ${firstTurnOpener()} Justo después responde directamente lo que pidió, en el mismo mensaje. NUNCA preguntes nombre ni ciudad al INICIO (eso va al final). Usa siempre "usted" (nunca "tú").`,
-					);
-				}
+				// El cliente tiene una pregunta o solicitud concreta
+				parts.push(
+					ctx.knownCustomerName
+						? `\nEs el PRIMER mensaje de la conversación. Su nombre en el sistema es "${ctx.knownCustomerName}". PROHIBIDO preguntar el nombre o la ciudad — ya están registrados en el sistema. Es el PRIMER mensaje y el cliente fue directo a su consulta/pedido. ${firstTurnOpener(ctx.knownCustomerName)} Justo después responde directamente lo que pidió, en el mismo mensaje (sin bloques separados). No añadas preguntas que no correspondan a la consulta. Usa siempre "usted" (nunca "tú").`
+						: `\nEl cliente es nuevo y no tenemos sus datos. Es el PRIMER mensaje y fue directo a su consulta/pedido. ${firstTurnOpener()} Justo después responde directamente lo que pidió, en el mismo mensaje. NUNCA preguntes nombre ni ciudad al INICIO (eso va al final). Usa siempre "usted" (nunca "tú").`,
+				);
 			}
 		} else {
 			parts.push(

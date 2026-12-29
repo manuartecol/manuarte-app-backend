@@ -9,6 +9,7 @@ import { ProductSearchService } from './agent-services/product-search.service';
 import { FlowsService } from './agent-services/flows.service';
 import {
 	AiUnavailableError,
+	getTimeGreeting,
 	isStaffAvailable,
 	isWithinClosingGrace,
 	isWithinOfficeHours,
@@ -61,6 +62,7 @@ import {
 	isPresentationQuestion,
 	statesQuantityBesidesSelection,
 } from './helpers/product-helpers';
+import { introduceGema } from './helpers/introduction';
 import {
 	AiStateService,
 	OffHoursNoticeKind,
@@ -1181,11 +1183,11 @@ export class WhatsAppAgentService {
 		if (isFirstInteraction) {
 			const isoCode = countryInfo?.isoCode ?? 'CO';
 			const localPhone = stripCallingCode(phoneNumber);
-			const [hadPrior, existingCustomer] = await Promise.all([
-				this.logService.hasInteractedBefore(phoneNumber, botPhoneNumberId),
+			const [hasMetGema, existingCustomer] = await Promise.all([
+				this.logService.hasMetGema(phoneNumber, botPhoneNumberId),
 				this.customerService.findByPhone(localPhone, isoCode),
 			]);
-			session.isFirstEverInteraction = !hadPrior;
+			session.isFirstEverInteraction = !hasMetGema;
 			if (existingCustomer?.fullName) {
 				session.knownCustomerName = existingCustomer.fullName;
 			}
@@ -1687,7 +1689,6 @@ export class WhatsAppAgentService {
 			aiPaymentMethod,
 			asksPresentation,
 			secondaryIntent: aiSecondaryIntent,
-			isFirstEverInteraction: session.isFirstEverInteraction,
 			knownCustomerName:
 				session.knownCustomerName ?? session.collectedCustomerName,
 			// Cliente nuevo sin datos: el cierre de la respuesta debe pedir nombre y ciudad,
@@ -1753,17 +1754,19 @@ export class WhatsAppAgentService {
 		}
 		// Misma honestidad que en la salida desde un flujo: si la tienda está
 		// cerrada, no prometemos atención inmediata.
-		const replyText =
+		let replyText =
 			intent === 'human_handoff' && handlerReply
 				? handlerReply + this.offHoursHandoffNote(botPhoneNumberId)
 				: handlerReply;
 
-		// Marcar que el bot ya se presentó como Gema (solo si es el primer contacto real)
+		// A un "muchas gracias" suelto no se le contesta presentándose
 		if (
+			replyText &&
+			intent !== 'farewell' &&
 			session.isFirstEverInteraction &&
-			session.knownCustomerName &&
 			!session.hasIntroducedByName
 		) {
+			replyText = introduceGema(replyText, getTimeGreeting());
 			session.hasIntroducedByName = true;
 		}
 

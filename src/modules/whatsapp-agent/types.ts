@@ -306,11 +306,11 @@ export interface UserSession {
 	} | null;
 	/** Elección de presentación pendiente (kilos sueltos vs bloque/caja) a resolver en el siguiente turno */
 	pendingPresentationChoice?: PendingPresentationChoice | null;
-	/** true si el número NUNCA ha interactuado con el bot según los logs (se evalúa una vez por sesión) */
+	/** true si Gema nunca le ha respondido a este número (se evalúa una vez por sesión) */
 	isFirstEverInteraction?: boolean;
 	/** Nombre completo del cliente en BD (cacheado en Redis para evitar query repetido) */
 	knownCustomerName?: string;
-	/** true después de que el bot ya se presentó como Gema y/o saludó por nombre en esta sesión */
+	/** true después de que Gema se presentó en esta sesión */
 	hasIntroducedByName?: boolean;
 	/** true después de que el bot ya mencionó al cliente por nombre en el primer show_cart de esta sesión */
 	hasShownCartByName?: boolean;

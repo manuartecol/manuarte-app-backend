@@ -8,26 +8,24 @@ import { WhatsAppErrorLogModel } from './error-log.model';
 
 export class WhatsAppLogService {
 	/**
-	 * Devuelve true si el número ya envió al menos un mensaje al bot (según la tabla de logs).
-	 * Se usa para distinguir clientes que nunca han hablado con el bot de los que sí.
+	 * Si Gema ya le ha respondido a este número en esta línea. Decide si se
+	 * presenta. No basta con que el cliente haya escrito: quien solo ha hablado
+	 * con un vendedor, o recibió el aviso de tienda cerrada, aún no la conoce.
 	 */
-	async hasInteractedBefore(
+	async hasMetGema(
 		phoneNumber: string,
 		botPhoneNumberId: string,
 	): Promise<boolean> {
-		// Acotado a la línea: un cliente con historial en Colombia sigue siendo
-		// una primera interacción cuando escribe por primera vez a Ecuador.
-		// Lo que escribió con la tienda cerrada no cuenta: Gema no le respondió y
-		// todavía no se ha presentado.
-		const count = await WhatsAppMessageLogModel.count({
+		const reply = await WhatsAppMessageLogModel.findOne({
 			where: {
 				phoneNumber,
 				botPhoneNumberId,
-				direction: 'inbound',
-				intent: { [Op.or]: [null, { [Op.ne]: 'skipped:off_hours' }] },
+				source: 'ai',
+				intent: { [Op.or]: [null, { [Op.ne]: 'off_hours_notice' }] },
 			},
+			attributes: ['id'],
 		});
-		return count > 0;
+		return !!reply;
 	}
 
 	/**
