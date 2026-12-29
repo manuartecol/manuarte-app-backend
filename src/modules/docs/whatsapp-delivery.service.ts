@@ -26,27 +26,44 @@ const TEMPLATE_BY_KIND: Record<DocKind, string> = {
 	billing: 'send_billing',
 };
 
-/**
- * Texto del envío directo por la línea, dentro de la ventana de 24 h. Es el
- * mismo de las plantillas `send_quote` y `send_billing` del WABA del agente,
- * para que el cliente reciba igual el documento con o sin plantilla. Si se
- * cambia una plantilla en Meta, hay que cambiarlo aquí también.
- */
-const CAPTION_BY_KIND: Record<
+type CaptionByKind = Record<
 	DocKind,
 	(name: string, serial: string, total: string) => string
-> = {
+>;
+
+/**
+ * Texto para retomar el contacto por la línea, dentro de la ventana de 24 h
+ * pero sin una conversación en curso. Es el mismo de las plantillas
+ * `send_quote` y `send_billing` del WABA del agente, para que el cliente reciba
+ * igual el documento con o sin plantilla. Si se cambia una plantilla en Meta,
+ * hay que cambiarlo aquí también.
+ */
+const FORMAL_CAPTION: CaptionByKind = {
 	quote: (name, serial, total) =>
 		`Hola *${name}*, 👋\n\n` +
 		`Le compartimos la cotización *#${serial}*\n\n` +
 		`💰 Total: *${total}*\n\n` +
-		'Muchas gracias por su confianza. Si tiene alguna pregunta o desea continuar con la aprobación, responda a este mensaje y con gusto le atendemos.',
+		'Si tiene alguna pregunta o desea realizar el pedido, responda a este mensaje.',
 	billing: (name, serial, total) =>
 		`Hola *${name}*, 👋\n\n` +
 		`Le enviamos la factura *#${serial}* de su compra.\n\n` +
 		`💰 Total: *${total}*\n\n` +
 		'Gracias por su preferencia. Si tiene alguna pregunta, responda a este mensaje.',
 };
+
+/**
+ * Texto en medio de una conversación: sin saludo ni invitación a responder, que
+ * ahí suenan fuera de contexto.
+ */
+const CHAT_CAPTION: CaptionByKind = {
+	quote: (_name, serial, total) =>
+		`Le comparto la cotización *#${serial}*. Total: *${total}*`,
+	billing: (_name, serial, total) =>
+		`Le comparto la factura *#${serial}*. Total: *${total}*. ¡Gracias por su compra!`,
+};
+
+/** Tiempo desde el último mensaje del chat en que se considera en curso. */
+const ACTIVE_CHAT_MS = 2 * 60 * 60 * 1000;
 
 const NO_NAME_GREETING = 'estimado cliente';
 
@@ -107,8 +124,8 @@ const isTemplateError = (error: unknown): boolean => {
  * 24 h está abierta, con plantilla si no. Luego la IA se pausa en esa
  * conversación, como cuando un vendedor escribe desde la app. Sin línea, o si
  * la plantilla de la línea no está disponible, sale por el número de
- * documentos, como antes. La copia a la tienda siempre va por el número de
- * documentos.
+ * documentos, como antes, y solo entonces la tienda recibe una copia: lo que
+ * sale por la línea ya queda en su propio chat.
  */
 export class DocsWhatsAppDeliveryService {
 	private whatsAppService;
@@ -130,10 +147,7 @@ export class DocsWhatsAppDeliveryService {
 			? getRegisteredLines().find(l => l.isoCode === doc.countryIsoCode)
 			: undefined;
 
-		if (line && (await this.sendThroughLine(line, doc))) {
-			this.sendShopCopy(doc);
-			return;
-		}
+		if (line && (await this.sendThroughLine(line, doc))) return;
 
 		const mediaId = await this.whatsAppService.uploadMedia(
 			doc.buffer,
@@ -185,17 +199,26 @@ export class DocsWhatsAppDeliveryService {
 		let sent = false;
 
 		if (windowOpen) {
+			const lastActivityAt = await this.logService.getLastActivityAt(
+				phone,
+				line.phoneNumberId,
+			);
+			const isActiveChat =
+				!!lastActivityAt &&
+				Date.now() - lastActivityAt.getTime() < ACTIVE_CHAT_MS;
+			const caption = (isActiveChat ? CHAT_CAPTION : FORMAL_CAPTION)[doc.kind](
+				name,
+				doc.serialNumber,
+				formatCurrency(doc.total),
+			);
+
 			try {
 				messageId = await this.whatsAppService.sendDocument(
 					phone,
 					mediaId,
 					line.phoneNumberId,
 					doc.filename,
-					CAPTION_BY_KIND[doc.kind](
-						name,
-						doc.serialNumber,
-						formatCurrency(doc.total),
-					),
+					caption,
 				);
 				sent = true;
 			} catch (error) {
@@ -251,28 +274,20 @@ export class DocsWhatsAppDeliveryService {
 
 	/**
 	 * Copia a la tienda por el número de documentos. Va aparte y sin esperar:
-	 * su fallo no afecta al cliente. Un media id solo sirve en el número que lo
-	 * subió, así que si el envío al cliente fue por la línea se sube de nuevo.
+	 * su fallo no afecta al cliente.
 	 */
-	private sendShopCopy = (doc: DocDelivery, docsMediaId?: string): void => {
+	private sendShopCopy = (doc: DocDelivery, mediaId: string): void => {
 		const shopPhone =
 			doc.countryIsoCode === 'CO'
 				? ENV.SHOP_NOTIFY_CO_PHONE
 				: ENV.SHOP_NOTIFY_EC_PHONE;
 		if (!shopPhone) return;
 
-		(async () => {
-			const mediaId =
-				docsMediaId ??
-				(await this.whatsAppService.uploadMedia(doc.buffer, doc.filename));
-			await this.whatsAppService.sendTemplate(
-				shopPhone,
-				mediaId,
-				this.templateParams(doc),
+		this.whatsAppService
+			.sendTemplate(shopPhone, mediaId, this.templateParams(doc))
+			.catch(err =>
+				console.error('Error sending WhatsApp to shop:', err.message),
 			);
-		})().catch(err =>
-			console.error('Error sending WhatsApp to shop:', err.message),
-		);
 	};
 
 	/**

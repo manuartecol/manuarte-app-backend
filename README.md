@@ -114,7 +114,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill in real values. It docume
 | Documentos PDF | `WHATSAPP_DOCS_PHONE_NUMBER_ID` — the dedicated number the panel sends quotes and invoices from. Not an agent line |
 | Agente Gema: lineas | `WHATSAPP_LINE_{CO,EC}_*` — one line per operation |
 | Agente Gema: comportamiento | `WHATSAPP_AI_PAUSE_TTL_SECONDS`, `AGENT_SYSTEM_USER_ID` (a user UUID of this app, not a WhatsApp id) |
-| Notificaciones a la tienda | `SHOP_NOTIFY_{CO,EC}_PHONE` — receives copies of quote and invoice PDFs, and is permanently on the agent's denylist. In Colombia it currently equals the agent line's own number |
+| Notificaciones a la tienda | `SHOP_NOTIFY_{CO,EC}_PHONE` — receives copies of the quote and invoice PDFs sent from the documents number (those sent through the agent line are not copied), and is permanently on the agent's denylist. In Colombia it currently equals the agent line's own number |
 | Pagos | Bold, PayPhone, Nequi and `PAYMENT_QR_EC_INFO` (Ecuador payment details — provisionally transfer text, to become a QR like Colombia's). Both payment API URLs are fixed in `payment-link.service.ts` and are not configurable |
 | Overrides de prueba | `TEST_PAYPHONE_IN_CO` |
 
