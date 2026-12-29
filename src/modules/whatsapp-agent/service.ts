@@ -288,6 +288,7 @@ export class WhatsAppAgentService {
 		session.pendingPresentationChoice = null;
 		session.pendingStockConfirmQty = undefined;
 		session.pendingStockInCart = undefined;
+		session.missingProductRequest = undefined;
 		await saveSession(botPhoneNumberId, phoneNumber, session);
 	};
 
@@ -596,6 +597,15 @@ export class WhatsAppAgentService {
 			phoneNumber,
 			timestamp,
 			messageId,
+			...(message.context && {
+				context: { id: message.context.id, fields: Object.keys(message.context) },
+			}),
+			...(message.referral && {
+				referral: {
+					type: message.referral.source_type,
+					id: message.referral.source_id,
+				},
+			}),
 		});
 
 		const mediaId = imageId ?? documentId ?? null;
@@ -1307,9 +1317,33 @@ export class WhatsAppAgentService {
 		const isFollowUp =
 			offHoursTexts.length > 0 &&
 			(await this.openai.continuesOffHours(offHoursTexts, receivedText));
+		// "Quiero 2" → "¿qué producto le interesa?" → "la de mango": son 2 de mango. Si
+		// contesta con otra cosa, lo que pidió antes se deja.
+		const missingProductRequest = session.missingProductRequest;
+		session.missingProductRequest = undefined;
+		const answer = missingProductRequest
+			? await this.openai.readProductTopic(
+					receivedText,
+					session.conversationHistory,
+				)
+			: null;
+		const namesMissingProduct = !!answer?.isNamed;
+		if (answer && !answer.isNamed && answer.topic !== 'ajeno') {
+			// "No sé, el de la foto": solo quien ve la foto puede contestarle.
+			await saveSession(botPhoneNumberId, phoneNumber, session);
+			await this.leaveToStaff(
+				phoneNumber,
+				botPhoneNumberId,
+				receivedText,
+				STAFF_PENDING_REPLY.media,
+			);
+			return;
+		}
 		const text = isFollowUp
 			? [...offHoursTexts, receivedText].join('\n')
-			: (staffChat?.request ?? receivedText);
+			: namesMissingProduct
+				? `${missingProductRequest} ${receivedText}`
+				: (staffChat?.request ?? receivedText);
 		const normalizedText = normalizeText(text);
 		const countryInfo =
 			session.lastCountryInfo ??
@@ -1841,6 +1875,7 @@ export class WhatsAppAgentService {
 			normalizedText,
 			countryInfo,
 			isFirstInteraction,
+			answersMissingProduct: !!missingProductRequest,
 			hasActiveList,
 			aiSearchQuery,
 			aiSelectionIndexes,

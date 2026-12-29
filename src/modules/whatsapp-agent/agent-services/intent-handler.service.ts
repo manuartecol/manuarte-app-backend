@@ -288,6 +288,8 @@ export type IntentContext = {
 	normalizedText: string;
 	countryInfo: CountryContext | null;
 	isFirstInteraction: boolean;
+	/** true si en el turno anterior se le preguntó de qué producto hablaba. */
+	answersMissingProduct?: boolean;
 	hasActiveList: boolean;
 	aiSearchQuery?: string;
 	/** Producto que pidió agregar y no se encontró: si lo que sale es otra cosa, hay que decirlo */
@@ -499,6 +501,25 @@ const lostAmount = (
 	(quantity ?? 1) === 1 &&
 	!(hint && (detectRequestedMeasure(hint) || presentationFormKeyword(hint)));
 
+const MISSING_PRODUCT_QUESTION = {
+	precio: 'Claro, ¿de qué producto le doy el precio?',
+	interes: 'Claro, ¿qué producto le interesa?',
+};
+/** Intenciones con que el NLU clasifica un mensaje al que le falta el producto. */
+const MAY_LACK_PRODUCT = new Set([
+	'general_question',
+	'search_product',
+	'select_product',
+	'product_followup',
+	'multi_product_add',
+	'edit_cart',
+	'purchase_intent',
+	'affirmation',
+	// El primer mensaje que el NLU no entiende ("me interesa") llega como saludo
+	'greeting',
+	'unknown',
+]);
+
 /** "2 kilos de cera de palma de vaso", "5 de fragancia avena 20 ml". */
 const spokenAmountOf = (label: string, units: number): string => {
 	const { amount } = stockOfferWords(label, undefined, units);
@@ -689,10 +710,57 @@ export class IntentHandlerService {
 		}
 	};
 
+	/**
+	 * La pregunta por el producto cuando el cliente habla de uno sin decir cuál y en la
+	 * conversación no hay ninguno al que se refiera. Sin esto la búsqueda respondía con
+	 * la pregunta frecuente más parecida.
+	 */
+	private askMissingProduct = async (
+		intent: string,
+		{ session, text, normalizedText, countryInfo, answersMissingProduct }: IntentContext,
+	): Promise<string | null> => {
+		const hasProductInContext =
+			!!session.lastProductList?.length ||
+			!!session.selectedProduct ||
+			!!session.cart?.length ||
+			!!session.lastRagDocTitle ||
+			!!session.lastQuoteId ||
+			!!session.pendingPurchaseFlow ||
+			!!session.pendingQuoteFlow;
+		// Nunca dos veces seguidas: si la respuesta no lo aclaró, sigue el camino de siempre
+		if (
+			hasProductInContext ||
+			answersMissingProduct ||
+			!MAY_LACK_PRODUCT.has(intent)
+		) {
+			return null;
+		}
+
+		const { topic, isNamed } = await this.openai.readProductTopic(
+			text,
+			session.conversationHistory,
+		);
+		if (topic === 'ajeno' || isNamed) return null;
+		// "Vainilla" a secas: el modelo no siempre sabe que es un producto, el catálogo sí
+		const { productFound } = await this.productSearchService.buildProductReply(
+			normalizedText,
+			countryInfo ?? session.lastCountryInfo ?? null,
+			text,
+		);
+		if (productFound) return null;
+		session.missingProductRequest = text;
+		// Una sola pregunta por mensaje: el nombre y la ciudad quedan para después
+		session.askedNameAndCity = false;
+		return MISSING_PRODUCT_QUESTION[topic];
+	};
+
 	private route = async (
 		intent: string,
 		ctx: IntentContext,
 	): Promise<string> => {
+		const missingProduct = await this.askMissingProduct(intent, ctx);
+		if (missingProduct) return missingProduct;
+
 		// "No los quiero" a "solo me quedan 7 más, ¿se las incluyo?": el NLU a veces lo da
 		// como quitar ese producto, y se perdía el que ya llevaba. Si no lo nombra, el no
 		// es a la oferta.

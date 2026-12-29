@@ -291,6 +291,8 @@ export interface UserSession {
 	lastQuoteSerial?: string;
 	/** Cantidad capeada al stock cuando fue insuficiente; el siguiente "Sí" la confirma */
 	pendingStockConfirmQty?: number;
+	/** Lo que pidió sin decir de qué producto ("quiero 2"): vale solo para su respuesta. */
+	missingProductRequest?: string;
 	/** Se le acaba de preguntar kilos sueltos o caja y no eligió: un "no" rechaza eso, no el pedido. */
 	presentationAsked?: boolean;
 	/** Cambia con cada oferta por poco stock: distingue una nueva de la anterior aunque ofrezca las mismas unidades. */
@@ -357,6 +359,10 @@ export interface WebhookMessage {
 	text?: { body?: string };
 	image?: { id?: string; caption?: string };
 	document?: { id?: string; caption?: string };
+	/** A qué responde el mensaje. Meta no documenta si llega al responder un estado. */
+	context?: { id?: string };
+	/** El anuncio desde el que escribió. */
+	referral?: { source_type?: string; source_id?: string };
 	/** Echo de edición: referencia al original y el contenido nuevo. */
 	edit?: {
 		original_message_id?: string;

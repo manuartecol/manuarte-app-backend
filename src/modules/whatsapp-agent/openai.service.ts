@@ -1251,6 +1251,68 @@ export class OpenAIService {
 	};
 
 	/**
+	 * Si el cliente habla de un producto y si dice cuál. "Precio 10 k" o "¿tienen de ese?"
+	 * no lo dicen: suelen responder un estado de la tienda, que llega sin la imagen. Se
+	 * pregunta aparte, y solo cuando no hay productos en la conversación, para no alterar
+	 * el NLU. Ante un fallo, 'ajeno': sigue el camino de siempre.
+	 */
+	readProductTopic = async (
+		userMessage: string,
+		history: ConversationTurn[] = [],
+	): Promise<{ topic: 'precio' | 'interes' | 'ajeno'; isNamed: boolean }> => {
+		const chat = history
+			.slice(-6)
+			.map(t => `${t.role === 'user' ? 'CLIENTE' : 'TIENDA'}: ${truncateText(t.text, 200)}`)
+			.join('\n');
+		try {
+			const response = await this.client.chat.completions.create({
+				model: 'gpt-4o-mini',
+				messages: [
+					{
+						role: 'system',
+						content:
+							'Una tienda de insumos para velas y jabones publica fotos de sus productos en WhatsApp. Los clientes le escriben, a veces contestando a una foto que tú no ves. Responde dos cosas sobre el MENSAJE:\n' +
+							'"producto": el producto o tipo de producto del que habla, copiado del mensaje o, si no lo nombra, del chat (por ejemplo glicerina, ceras o mechas). Un aroma, un color, una marca o una referencia también dicen cuál es: "mango", "de vainilla", "la blanca", "apf". Escribe "ninguno" si no se dice en ninguna parte: "precio", "me interesa", "quiero 2", "el de 5 kilos" o "el de la foto" no dicen cuál es. Nunca lo supongas.\n' +
+							'"tema":\n' +
+							'- "precio": cuánto vale un producto. Ej: "precio", "¿qué valor tiene?", "¿cuánto el de 5 kilos?".\n' +
+							'- "interes": cualquier otra cosa sobre un producto: que le gusta, le interesa, lo quiere, lo pide, si hay, si queda, cómo es o en qué tamaños viene. Vale igual si no dice cuál. Ej: "¿tienen de ese?", "me interesa", "quiero 2", "¿hay disponible?", "qué lindo".\n' +
+							'- "ajeno": no trata de un producto en particular: saludo, agradecimiento, insistencia ("¿hola?", "¿entonces?"), quién atiende, envíos, pagos, ubicación, horario, ventas al por mayor, un pedido que ya hizo, cuánto cobrar por sus velas, cómo hacer algo, qué vende la tienda, el catálogo o la lista de precios completa, o "quiero hacer un pedido".',
+					},
+					{
+						role: 'user',
+						content: `${chat ? `CHAT:\n${chat}\n\n` : ''}MENSAJE: ${userMessage}`,
+					},
+				],
+				temperature: 0,
+				response_format: {
+					type: 'json_schema',
+					json_schema: {
+						name: 'missing_product',
+						strict: true,
+						schema: {
+							type: 'object',
+							properties: {
+								producto: { type: 'string' },
+								tema: { type: 'string', enum: ['precio', 'interes', 'ajeno'] },
+							},
+							required: ['producto', 'tema'],
+							additionalProperties: false,
+						},
+					},
+				},
+			});
+			const { producto, tema } = JSON.parse(
+				response.choices[0]?.message?.content ?? '{}',
+			) as { producto?: string; tema?: 'precio' | 'interes' | 'ajeno' };
+			const isNamed = !!producto?.trim() && !/^ningun/i.test(producto.trim());
+			return { topic: tema ?? 'ajeno', isNamed };
+		} catch (err) {
+			console.error('[WhatsApp Agent] Could not tell which product it is about:', err);
+			return { topic: 'ajeno', isNamed: false };
+		}
+	};
+
+	/**
 	 * Qué hacer con el primer mensaje que Gema recibe en un chat que llevaba un
 	 * vendedor. `request` es lo que pide el cliente, completo, para atenderlo sin
 	 * haber visto el chat. Ante un fallo queda para el vendedor: es peor contestar
