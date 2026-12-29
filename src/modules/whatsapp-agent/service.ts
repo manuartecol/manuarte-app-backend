@@ -1,6 +1,11 @@
 import axios, { AxiosError } from 'axios';
 import { ENV } from '../../config/env';
-import { WhatsAppLogService } from './logging/log.service';
+import {
+	NO_REPLY_INTENT,
+	STAFF_PENDING_INTENT,
+	ThreadMessage,
+	WhatsAppLogService,
+} from './logging/log.service';
 import { CountryService } from './agent-services/country.service';
 import { MediaHandlerService } from './agent-services/media-handler.service';
 import { OpenAIService, NLUIntent } from './openai.service';
@@ -84,8 +89,8 @@ import { RagDocService } from '../rag-docs/service';
 import { RagDocModel } from '../rag-docs/model';
 
 /**
- * Contenido que Gema no sabe leer (hoy se ignora) pero que sí es un cliente
- * escribiendo: con la tienda cerrada también recibe el aviso.
+ * Contenido que Gema no sabe leer pero que sí es un cliente escribiendo: queda
+ * para un vendedor y, con la tienda cerrada, también recibe el aviso.
  */
 const UNREADABLE_CONTENT = new Set([
 	'audio',
@@ -95,6 +100,16 @@ const UNREADABLE_CONTENT = new Set([
 	'contacts',
 	'order',
 ]);
+
+/** Frases con que Gema deja al cliente esperando a un vendedor, sin nombrarlo. */
+const STAFF_PENDING_REPLY = {
+	confirmar: 'Permítame y lo confirmo.',
+	vendedor: 'En un momento le respondo.',
+	media: 'Permítame un momento y le respondo.',
+};
+
+/** Tiempo en que el cliente siente que sigue en la misma charla con la tienda. */
+const SAME_CHAT_MS = 24 * 60 * 60 * 1000;
 
 /** Intenciones con que el cliente deja la pregunta de opciones y sigue con otra cosa. */
 const MOVES_ON_FROM_CHOICE = new Set([
@@ -348,6 +363,7 @@ export class WhatsAppAgentService {
 			this.sendReply,
 			this.billingService,
 			this.aiStateService,
+			this.leaveMediaToStaff,
 		);
 		this.intentHandlerService = new IntentHandlerService(
 			this.openai,
@@ -590,11 +606,11 @@ export class WhatsAppAgentService {
 				: null;
 
 		const isClosed = await this.isClosedFor(line, phoneNumber);
-		const isUnreadable = !text && !mediaId;
-		if (
-			isUnreadable &&
-			!(isClosed && UNREADABLE_CONTENT.has(message?.type ?? ''))
-		) {
+		const type = message?.type ?? 'media';
+		const caption = message?.image?.caption ?? message?.document?.caption;
+		const content = text ?? (caption ? `[${type}] ${caption}` : `[${type}]`);
+		const isReaction = type === 'reaction';
+		if (!text && !mediaId && !isReaction && !UNREADABLE_CONTENT.has(type)) {
 			console.warn('[WhatsApp Agent] Event without text or media, ignoring.');
 			return;
 		}
@@ -607,10 +623,16 @@ export class WhatsAppAgentService {
 			this.logInbound(
 				line,
 				phoneNumber,
-				text ?? `[${mediaType ?? 'media'}]`,
+				content,
 				`skipped:${access.reason}`,
 				messageId,
 			);
+			return;
+		}
+
+		// Con la tienda cerrada un sticker sí recibe el aviso: puede ser su saludo.
+		if (isReaction || (type === 'sticker' && !isClosed)) {
+			this.logInbound(line, phoneNumber, content, NO_REPLY_INTENT, messageId);
 			return;
 		}
 
@@ -645,7 +667,7 @@ export class WhatsAppAgentService {
 			this.logInbound(
 				line,
 				phoneNumber,
-				text ?? `[${mediaType ?? 'media'}]`,
+				content,
 				'skipped:paused',
 				messageId,
 			);
@@ -664,7 +686,7 @@ export class WhatsAppAgentService {
 				phoneNumber,
 				isReceipt
 					? '[Comprobante de pago por revisar]'
-					: (text ?? `[${message?.type ?? 'media'}]`),
+					: content,
 				'skipped:off_hours',
 				messageId,
 			);
@@ -685,11 +707,18 @@ export class WhatsAppAgentService {
 				botPhoneNumberId,
 				mediaId,
 				mediaType,
+				content,
 			).catch(err =>
 				console.error('[WhatsApp Agent] Error handling incoming media:', err),
 			);
 		} else if (text) {
 			this.bufferMessage(phoneNumber, botPhoneNumberId, text);
+		} else {
+			this.runInTurn(phoneNumber, botPhoneNumberId, () =>
+				this.leaveMediaToStaff(phoneNumber, botPhoneNumberId, content),
+			).catch(err =>
+				console.error('[WhatsApp Agent] Error handling incoming media:', err),
+			);
 		}
 	};
 
@@ -1020,7 +1049,10 @@ export class WhatsAppAgentService {
 			);
 	};
 
-	/** Cancela el debounce pendiente de un cliente y descarta lo acumulado. */
+	/**
+	 * Cancela el debounce pendiente de un cliente. Gema ya no contesta lo
+	 * acumulado, pero queda en el registro para quien lo atienda.
+	 */
 	private discardBufferedMessages = (
 		botPhoneNumberId: string,
 		phoneNumber: string,
@@ -1031,6 +1063,16 @@ export class WhatsAppAgentService {
 
 		clearTimeout(buffered.timer);
 		this.messageBuffer.delete(key);
+		const line = getLineByPhoneNumberId(botPhoneNumberId);
+		if (line) {
+			this.logInbound(
+				line,
+				phoneNumber,
+				buffered.texts.join('\n'),
+				'skipped:paused',
+				null,
+			);
+		}
 		console.log(
 			`[WhatsApp Agent] Discarded ${buffered.texts.length} buffered message(s) from ${phoneNumber}: a human took over.`,
 		);
@@ -1080,14 +1122,90 @@ export class WhatsAppAgentService {
 		}, BUFFER_WAIT_MS);
 	};
 
-	private processAndReply = async (
+	/**
+	 * Deja al cliente esperando a un vendedor: se lo dice una vez y se aparta, para
+	 * no repetir la frase si insiste.
+	 */
+	private leaveToStaff = async (
 		phoneNumber: string,
 		botPhoneNumberId: string,
-		text: string,
-	) => {
-		// Cola serial por usuario: garantiza que no se procesen dos mensajes del
-		// mismo número en paralelo, evitando que un handler sobrescriba los
-		// cambios de sesión (carrito) que hizo otro handler concurrente.
+		received: string,
+		reply: string,
+	): Promise<void> => {
+		const line = getLineByPhoneNumberId(botPhoneNumberId);
+		if (!line) return;
+
+		this.logInbound(line, phoneNumber, received, STAFF_PENDING_INTENT, null);
+		const text = reply + this.offHoursHandoffNote(botPhoneNumberId);
+		const isSent = await this.sendReply(phoneNumber, botPhoneNumberId, text);
+		// Si un vendedor ya tomó el chat, su pausa manda y no se toca.
+		if (!(await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber))) {
+			await this.aiStateService.pause(
+				botPhoneNumberId,
+				phoneNumber,
+				'staff_pending',
+			);
+		}
+		await this.clearInFlightFlows(botPhoneNumberId, phoneNumber);
+		if (!isSent) return;
+
+		await this.logService.logMessage({
+			phoneNumber,
+			botPhoneNumberId,
+			direction: 'outbound',
+			text,
+			intent: STAFF_PENDING_INTENT,
+			countryPrefix: this.countryPrefixOf(phoneNumber),
+		});
+	};
+
+	/** Un audio, una foto o algo más que Gema no puede leer. */
+	private leaveMediaToStaff = async (
+		phoneNumber: string,
+		botPhoneNumberId: string,
+		label: string,
+	): Promise<void> => {
+		const line = getLineByPhoneNumberId(botPhoneNumberId);
+		if (!line) return;
+
+		// Lo que escribió junto con la foto o el audio es parte de lo mismo.
+		this.discardBufferedMessages(botPhoneNumberId, phoneNumber);
+		if (await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber)) {
+			this.logInbound(line, phoneNumber, label, 'skipped:paused', null);
+			return;
+		}
+
+		const [hasMetGema, staffThread] = await Promise.all([
+			this.logService.hasMetGema(phoneNumber, botPhoneNumberId),
+			this.logService.getStaffThread(phoneNumber, botPhoneNumberId),
+		]);
+		const isStranger = !hasMetGema && !this.isSameChat(staffThread);
+		await this.leaveToStaff(
+			phoneNumber,
+			botPhoneNumberId,
+			label,
+			isStranger
+				? introduceGema(STAFF_PENDING_REPLY.media, getTimeGreeting())
+				: STAFF_PENDING_REPLY.media,
+		);
+	};
+
+	/** Si un vendedor le escribió hace poco: presentarse o saludar de cero sobraría. */
+	private isSameChat = (thread: ThreadMessage[] | null): boolean =>
+		!!thread?.some(
+			m => m.isHuman && Date.now() - m.at.getTime() < SAME_CHAT_MS,
+		);
+
+	/**
+	 * Cola serial por usuario: garantiza que no se procesen dos mensajes del mismo
+	 * número en paralelo, evitando que un handler sobrescriba los cambios de sesión
+	 * (carrito) que hizo otro handler concurrente.
+	 */
+	private runInTurn = async (
+		phoneNumber: string,
+		botPhoneNumberId: string,
+		task: () => Promise<void>,
+	): Promise<void> => {
 		const key = this.conversationKey(botPhoneNumberId, phoneNumber);
 		const prev = this.processingQueue.get(key);
 		let resolveCurrent!: () => void;
@@ -1098,15 +1216,7 @@ export class WhatsAppAgentService {
 		if (prev) await prev;
 
 		try {
-			await this.doProcessAndReply(phoneNumber, botPhoneNumberId, text);
-
-			// Invariante al cerrar el turno, cualquiera que sea la salida: una
-			// conversación en pausa no conserva flujos a medias. Cubre tanto el
-			// traspaso como el caso en que un empleado tomó la conversación
-			// mientras este turno se procesaba.
-			if (await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber)) {
-				await this.clearInFlightFlows(botPhoneNumberId, phoneNumber);
-			}
+			await task();
 		} finally {
 			resolveCurrent();
 			// Limpiar la entrada solo si sigue siendo la nuestra (no hay otra en cola)
@@ -1116,11 +1226,64 @@ export class WhatsAppAgentService {
 		}
 	};
 
+	private processAndReply = (
+		phoneNumber: string,
+		botPhoneNumberId: string,
+		text: string,
+	): Promise<void> =>
+		this.runInTurn(phoneNumber, botPhoneNumberId, async () => {
+			await this.doProcessAndReply(phoneNumber, botPhoneNumberId, text);
+
+			// Invariante al cerrar el turno, cualquiera que sea la salida: una
+			// conversación en pausa no conserva flujos a medias. Cubre tanto el
+			// traspaso como el caso en que un empleado tomó la conversación
+			// mientras este turno se procesaba.
+			if (await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber)) {
+				await this.clearInFlightFlows(botPhoneNumberId, phoneNumber);
+			}
+		});
+
 	private doProcessAndReply = async (
 		phoneNumber: string,
 		botPhoneNumberId: string,
 		receivedText: string,
 	) => {
+		// Si el chat lo llevaba un vendedor, primero se lee lo que hablaron: Gema no
+		// lo vio, y contestaría como si el cliente llegara de cero.
+		const staffThread = await this.logService
+			.getStaffThread(phoneNumber, botPhoneNumberId)
+			.catch(err => {
+				console.error('[WhatsApp Agent] Could not load the staff chat:', err);
+				return null;
+			});
+		const staffChat = staffThread
+			? await this.openai.readStaffChat(staffThread, receivedText)
+			: null;
+		if (staffChat) {
+			console.log(
+				`[WhatsApp Agent] Staff chat with ${phoneNumber} resumed as "${staffChat.kind}".`,
+			);
+		}
+		if (staffChat?.kind === 'cierre') {
+			const line = getLineByPhoneNumberId(botPhoneNumberId);
+			if (line) {
+				this.logInbound(line, phoneNumber, receivedText, NO_REPLY_INTENT, null);
+			}
+			return;
+		}
+		if (staffChat?.kind === 'confirmar' || staffChat?.kind === 'vendedor') {
+			await this.leaveToStaff(
+				phoneNumber,
+				botPhoneNumberId,
+				receivedText,
+				STAFF_PENDING_REPLY[staffChat.kind],
+			);
+			return;
+		}
+		// Lo que Gema recordaba es de antes del vendedor (ver resetDialogueState).
+		if (staffChat) await this.resetDialogueState(botPhoneNumberId, phoneNumber);
+		const isResumingStaffChat = staffChat?.kind === 'continua';
+
 		// Read session first so we can reuse cached countryInfo
 		const session: UserSession = await getSession(botPhoneNumberId, phoneNumber);
 
@@ -1130,7 +1293,7 @@ export class WhatsAppAgentService {
 		// como si lo hubiera enviado en varias partes. Sin esto, a un "¿entonces?"
 		// de la mañana Gema no sabría qué pidió anoche. Al log va solo lo recibido.
 		const offHoursTexts =
-			line?.officeHoursOnly && !session.lastActivityAt
+			line?.officeHoursOnly && !session.lastActivityAt && !isResumingStaffChat
 				? await this.logService
 						.getUnansweredOffHoursTexts(phoneNumber, botPhoneNumberId)
 						.catch(err => {
@@ -1146,7 +1309,7 @@ export class WhatsAppAgentService {
 			(await this.openai.continuesOffHours(offHoursTexts, receivedText));
 		const text = isFollowUp
 			? [...offHoursTexts, receivedText].join('\n')
-			: receivedText;
+			: (staffChat?.request ?? receivedText);
 		const normalizedText = normalizeText(text);
 		const countryInfo =
 			session.lastCountryInfo ??
@@ -1173,26 +1336,30 @@ export class WhatsAppAgentService {
 		const now = Date.now();
 		const RESUMPTION_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutos
 		const hasActiveList = (session.lastProductList?.length ?? 0) > 0;
-		const isFirstInteraction = !session.lastActivityAt;
+		const isNewSession = !session.lastActivityAt;
+		// Al seguir la charla del vendedor no se saluda: ya venían hablando.
+		const isFirstInteraction = isNewSession && !isResumingStaffChat;
 		const isResumption =
-			!isFirstInteraction &&
+			!isNewSession &&
 			now - session.lastActivityAt! > RESUMPTION_THRESHOLD_MS &&
 			hasActiveList;
 
 		// ── Lookup de primera interacción y nombre de cliente (solo en primera sesión) ──
-		if (isFirstInteraction) {
+		if (isNewSession) {
 			const isoCode = countryInfo?.isoCode ?? 'CO';
 			const localPhone = stripCallingCode(phoneNumber);
 			const [hasMetGema, existingCustomer] = await Promise.all([
 				this.logService.hasMetGema(phoneNumber, botPhoneNumberId),
 				this.customerService.findByPhone(localPhone, isoCode),
 			]);
-			session.isFirstEverInteraction = !hasMetGema;
+			const isKnownChat = isResumingStaffChat || this.isSameChat(staffThread);
+			session.isFirstEverInteraction = !hasMetGema && !isKnownChat;
 			if (existingCustomer?.fullName) {
 				session.knownCustomerName = existingCustomer.fullName;
 			}
-			// Si no hay datos del cliente, el bot va a pedir nombre y ciudad en su respuesta
-			if (!existingCustomer) {
+			// Si no hay datos del cliente, el bot va a pedir nombre y ciudad en su
+			// respuesta. No en un chat que ya venía: pudo darlos, y la cotización los pide.
+			if (!existingCustomer && !isKnownChat) {
 				session.awaitingNameAndCity = true;
 			}
 			console.log(
@@ -1862,12 +2029,14 @@ export class WhatsAppAgentService {
 		botPhoneNumberId: string,
 		mediaId: string,
 		mediaType: 'image' | 'document',
+		label: string,
 	): Promise<void> => {
 		return this.mediaHandlerService.handleIncomingImage(
 			phoneNumber,
 			botPhoneNumberId,
 			mediaId,
 			mediaType,
+			label,
 			this.processingQueue,
 		);
 	};

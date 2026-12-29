@@ -6,6 +6,23 @@ import {
 import { WhatsAppQueryLogModel, QueryType } from './query-log.model';
 import { WhatsAppErrorLogModel } from './error-log.model';
 
+/** Quedó para un vendedor: lo que escribió el cliente y la frase de espera de Gema. */
+export const STAFF_PENDING_INTENT = 'staff_pending';
+
+/** No espera respuesta: un sticker, una reacción o un "ok, gracias" al vendedor. */
+export const NO_REPLY_INTENT = 'skipped:no_reply';
+
+/** Hasta cuándo se busca lo último que habló un vendedor con el cliente. */
+const STAFF_THREAD_DAYS = 7;
+const STAFF_THREAD_MESSAGES = 16;
+
+export interface ThreadMessage {
+	from: 'cliente' | 'tienda';
+	text: string;
+	at: Date;
+	isHuman: boolean;
+}
+
 export class WhatsAppLogService {
 	/**
 	 * Si Gema ya le ha respondido a este número en esta línea. Decide si se
@@ -29,6 +46,61 @@ export class WhatsAppLogService {
 	}
 
 	/**
+	 * Los últimos mensajes de un chat que quedó en manos de un vendedor, en orden:
+	 * él fue el último en responder, o el cliente sigue esperándolo (lo que mandó
+	 * no lo puede leer Gema). Null si la última en atender fue Gema o no hay nada.
+	 */
+	async getStaffThread(
+		phoneNumber: string,
+		botPhoneNumberId: string,
+	): Promise<ThreadMessage[] | null> {
+		const rows = await WhatsAppMessageLogModel.findAll({
+			where: {
+				phoneNumber,
+				botPhoneNumberId,
+				createdDate: {
+					[Op.gt]: new Date(Date.now() - STAFF_THREAD_DAYS * 24 * 60 * 60 * 1000),
+				},
+				intent: {
+					[Op.or]: [
+						null,
+						{
+							[Op.notIn]: [
+								'off_hours_notice',
+								'test_command:resume',
+								'skipped:command',
+								NO_REPLY_INTENT,
+							],
+						},
+					],
+				},
+			},
+			attributes: ['direction', 'source', 'text', 'intent', 'createdDate'],
+			order: [['createdDate', 'DESC']],
+			limit: STAFF_THREAD_MESSAGES,
+			raw: true,
+		});
+
+		const lastReplyAt = rows.findIndex(r => r.direction === 'outbound');
+		const lastReply = rows[lastReplyAt];
+		const unanswered = lastReplyAt < 0 ? rows : rows.slice(0, lastReplyAt);
+		const isWithStaff =
+			lastReply?.source === 'human' ||
+			lastReply?.intent === STAFF_PENDING_INTENT ||
+			unanswered.some(
+				r => r.intent === 'skipped:off_hours' && r.text.startsWith('['),
+			);
+		if (!isWithStaff) return null;
+
+		return rows.reverse().map(r => ({
+			from: r.direction === 'inbound' ? 'cliente' : 'tienda',
+			text: r.text,
+			at: (r as unknown as { createdDate: Date }).createdDate,
+			isHuman: r.source === 'human',
+		}));
+	}
+
+	/**
 	 * Momento del último mensaje del cliente en una línea, según el log. Sirve
 	 * para saber si sigue abierta la ventana de 24 h de Meta, en la que se puede
 	 * escribir sin plantilla. Si el mensaje no quedó registrado (por ejemplo, un
@@ -42,6 +114,27 @@ export class WhatsAppLogService {
 	): Promise<Date | null> {
 		const row = await WhatsAppMessageLogModel.findOne({
 			where: { phoneNumber, botPhoneNumberId, direction: 'inbound' },
+			order: [['createdDate', 'DESC']],
+			attributes: ['createdDate'],
+		});
+		return (row?.get('createdDate') as Date | undefined) ?? null;
+	}
+
+	/**
+	 * Momento del último mensaje del chat, lo haya escrito el cliente, un
+	 * vendedor o Gema. El aviso automático de tienda cerrada no cuenta: nadie
+	 * está conversando.
+	 */
+	async getLastActivityAt(
+		phoneNumber: string,
+		botPhoneNumberId: string,
+	): Promise<Date | null> {
+		const row = await WhatsAppMessageLogModel.findOne({
+			where: {
+				phoneNumber,
+				botPhoneNumberId,
+				intent: { [Op.or]: [null, { [Op.ne]: 'off_hours_notice' }] },
+			},
 			order: [['createdDate', 'DESC']],
 			attributes: ['createdDate'],
 		});
@@ -78,8 +171,8 @@ export class WhatsAppLogService {
 				createdDate: {
 					[Op.gt]: (lastReply?.get('createdDate') as Date | undefined) ?? since,
 				},
-				// Sin texto solo queda una etiqueta: "[audio]", "[image]"
-				text: { [Op.notLike]: '[%]' },
+				// Audios y fotos quedan como "[audio]" o "[image] ¿tiene esto?"
+				text: { [Op.notLike]: '[%' },
 			},
 			order: [['createdDate', 'DESC']],
 			attributes: ['text'],

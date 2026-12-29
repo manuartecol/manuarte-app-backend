@@ -541,6 +541,42 @@ export function withoutMeasures(normalizedText: string): string {
 	);
 }
 
+// Aparte de NUMBER_WORDS, que también decide qué número es una opción de la lista
+const LARGER_NUMBER_WORDS: Record<string, number> = {
+	par: 2,
+	once: 11,
+	doce: 12,
+	docena: 12,
+	trece: 13,
+	catorce: 14,
+	quince: 15,
+	dieciseis: 16,
+	diecisiete: 17,
+	dieciocho: 18,
+	diecinueve: 19,
+	veinte: 20,
+	treinta: 30,
+	cuarenta: 40,
+	cincuenta: 50,
+};
+
+/**
+ * true si el cliente dijo esa cantidad, en cifras o en letras, fuera de una medida:
+ * "dos fragancias de 20 ml" dice 2; "500 gramos" no dice 500. Espera el texto ya
+ * normalizado
+ */
+export function saysUnits(normalizedText: string, units: number): boolean {
+	const text = withoutMeasures(normalizedText);
+	if (new RegExp(`(^|\\D)${units}(\\D|$)`).test(text)) return true;
+	const words = Object.entries({ ...NUMBER_WORDS, ...LARGER_NUMBER_WORDS })
+		.filter(([, value]) => value === units)
+		.map(([word]) => word);
+	return (
+		words.length > 0 &&
+		new RegExp(`\\b(?:${words.join('|')})\\b(?!\\s+${MEASURE_UNIT}\\b)`).test(text)
+	);
+}
+
 // "de 10 kg", "la que viene en 10 kilos", "en 500 ml", "presentación de 1 litro"
 const PRESENTATION_CUE = new RegExp(
 	`\\bde\\s+${MEASURE_AMOUNT}\\b` +

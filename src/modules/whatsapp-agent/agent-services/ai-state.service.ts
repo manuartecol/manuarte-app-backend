@@ -19,11 +19,13 @@ const SELF_SEND_TTL_SECONDS = 60 * 60;
  * afirmaría que hubo un mensaje humano que nunca existió.
  */
 /** `ai_unavailable`: el modelo falló y la conversación pasó al equipo. */
+/** `staff_pending`: el cliente espera algo que Gema no puede responder. */
 /** `receipt_review`: pagó con la tienda cerrada y un vendedor debe revisarlo. */
 export type PauseReason =
 	| 'human_reply'
 	| 'customer_request'
 	| 'ai_unavailable'
+	| 'staff_pending'
 	| 'receipt_review';
 
 /** Un pago merece su propio aviso aunque el cliente ya haya recibido el general. */

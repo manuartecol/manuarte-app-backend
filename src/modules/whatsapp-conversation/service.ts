@@ -55,7 +55,8 @@ const NOT_A_HUMAN_REPLY = `('test_command:resume', 'human_document')`;
  *
  * El último mensaje y el estado se toman de toda la conversación, no solo del
  * rango: interesa saber si el cliente sigue esperando hoy. El aviso de tienda
- * cerrada no cuenta como respuesta: el cliente sigue esperando a un vendedor.
+ * cerrada y el "En un momento le respondo" no cuentan como respuesta: el cliente
+ * sigue esperando a un vendedor. Un sticker o un "gracias" no esperan ninguna.
  *
  * Orden de los estados: primero el cliente sin responder, porque es lo único
  * que hay que atender ya; luego Gema no activa, para que la semana 1 (solo en
@@ -85,7 +86,9 @@ const conversationsSql = (hasInternal: boolean) => `
 			), false) AS ai_replied,
 			COALESCE(BOOL_OR(
 				(source = 'human' AND COALESCE(intent, '') NOT IN ${NOT_A_HUMAN_REPLY})
-				OR intent IN ('human_handoff', 'ai_unavailable', 'skipped:paused')
+				OR intent IN (
+					'human_handoff', 'ai_unavailable', 'skipped:paused', 'staff_pending'
+				)
 			), false) AS handed_off,
 			COALESCE(BOOL_AND(
 				direction <> 'inbound'
@@ -136,7 +139,10 @@ const conversationsSql = (hasInternal: boolean) => `
 			FROM whatsapp_message_log m
 			WHERE m."botPhoneNumberId" = c."botPhoneNumberId"
 				AND m."phoneNumber" = c."phoneNumber"
-				AND COALESCE(m.intent, '') <> 'off_hours_notice'
+				AND COALESCE(m.intent, '') NOT IN ('off_hours_notice', 'skipped:no_reply')
+				AND NOT (
+					m.direction = 'outbound' AND COALESCE(m.intent, '') = 'staff_pending'
+				)
 			ORDER BY m."createdDate" DESC
 			LIMIT 1
 		) last

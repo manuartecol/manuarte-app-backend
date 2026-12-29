@@ -18,6 +18,12 @@ type SendReplyFn = (
 	text: string,
 ) => Promise<unknown>;
 
+type LeaveMediaToStaffFn = (
+	phoneNumber: string,
+	botPhoneNumberId: string,
+	label: string,
+) => Promise<void>;
+
 export class MediaHandlerService {
 	constructor(
 		private countryService: CountryService,
@@ -26,6 +32,7 @@ export class MediaHandlerService {
 		private sendReply: SendReplyFn,
 		private billingService: BillingService,
 		private aiStateService: AiStateService,
+		private leaveMediaToStaff: LeaveMediaToStaffFn,
 	) {}
 
 	handleIncomingImage = (
@@ -33,6 +40,7 @@ export class MediaHandlerService {
 		botPhoneNumberId: string,
 		mediaId: string,
 		mediaType: 'image' | 'document',
+		label: string,
 		processingQueue: Map<string, Promise<void>>,
 	): Promise<void> => {
 		// Misma clave que el agente (<phoneNumberId>:<teléfono>): comparten Map,
@@ -53,6 +61,7 @@ export class MediaHandlerService {
 					botPhoneNumberId,
 					mediaId,
 					mediaType,
+					label,
 				);
 			} finally {
 				resolveCurrent();
@@ -69,6 +78,7 @@ export class MediaHandlerService {
 		botPhoneNumberId: string,
 		mediaId: string,
 		mediaType: 'image' | 'document',
+		label: string,
 	): Promise<void> => {
 		// Segunda comprobación: la media llega por una vía propia y se procesa en
 		// cola, así que un empleado puede haber tomado la conversación entre la
@@ -78,6 +88,7 @@ export class MediaHandlerService {
 			console.log(
 				`[WhatsApp Agent] Media from ${phoneNumber} skipped: a human is handling the conversation.`,
 			);
+			await this.leaveMediaToStaff(phoneNumber, botPhoneNumberId, label);
 			return;
 		}
 
@@ -88,10 +99,7 @@ export class MediaHandlerService {
 			step !== 'awaiting_receipt' &&
 			step !== 'awaiting_payment_confirmation'
 		) {
-			// Media outside receipt flow: ignore silently
-			console.log(
-				`[WhatsApp Agent] Received media from ${phoneNumber} outside receipt flow, ignoring.`,
-			);
+			await this.leaveMediaToStaff(phoneNumber, botPhoneNumberId, label);
 			return;
 		}
 

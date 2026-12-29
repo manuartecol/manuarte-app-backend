@@ -355,8 +355,8 @@ export interface WebhookMessage {
 	timestamp?: string;
 	type?: string;
 	text?: { body?: string };
-	image?: { id?: string };
-	document?: { id?: string };
+	image?: { id?: string; caption?: string };
+	document?: { id?: string; caption?: string };
 	/** Echo de edición: referencia al original y el contenido nuevo. */
 	edit?: {
 		original_message_id?: string;

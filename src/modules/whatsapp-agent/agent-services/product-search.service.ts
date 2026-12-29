@@ -46,7 +46,7 @@ import {
 	formatMeasureAmount,
 	Measure,
 	PRESENTATION_AMBIGUITY_MIN_GRAMS,
-	withoutMeasures,
+	saysUnits,
 } from '../helpers/product-helpers';
 import { addToCart } from '../helpers/cart-helpers';
 
@@ -413,11 +413,10 @@ export class ProductSearchService {
 		// pedido (20 ml = 1 frasco). Solo cuenta si el número aparece en el texto
 		// FUERA de la medida, para no multiplicar "4 kilos" (el NLU repite el 4 en
 		// quantity) ni convertir "500 gramos" en 500 unidades.
-		const statedText = customerText ? withoutMeasures(customerText) : '';
 		const unitsFromMeasure = (measureUnits: number, qty: number): number =>
 			measureUnits === 1 &&
 			qty > 1 &&
-			new RegExp(`(^|\\D)${qty}(\\D|$)`).test(statedText)
+			saysUnits(customerText ?? '', qty)
 				? qty
 				: measureUnits;
 

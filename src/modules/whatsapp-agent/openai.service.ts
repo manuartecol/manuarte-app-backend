@@ -3,10 +3,21 @@ import { ENV } from '../../config/env';
 import { formatPrice, getTimeGreeting, truncateText } from './utils';
 import { stockOfferWords } from './helpers/product-helpers';
 import type { CartChange, ConversationTurn } from './types';
+import type { ThreadMessage } from './logging/log.service';
 import {
 	CONVERSATION_HISTORY_MAX_TURNS,
 	CONVERSATION_HISTORY_MESSAGE_MAX_CHARS,
 } from './constants';
+
+/** Ver `readStaffChat`. */
+const STAFF_CHAT_KINDS = [
+	'cierre',
+	'confirmar',
+	'vendedor',
+	'continua',
+	'nuevo',
+] as const;
+export type StaffChatKind = (typeof STAFF_CHAT_KINDS)[number];
 
 const SYSTEM_PROMPT = `
 Eres Gema, asesora de Manuarte. Manuarte es una tienda de insumos para fabricación de jabones y velas.
@@ -1240,6 +1251,89 @@ export class OpenAIService {
 	};
 
 	/**
+	 * Qué hacer con el primer mensaje que Gema recibe en un chat que llevaba un
+	 * vendedor. `request` es lo que pide el cliente, completo, para atenderlo sin
+	 * haber visto el chat. Ante un fallo queda para el vendedor: es peor contestar
+	 * sin contexto.
+	 */
+	readStaffChat = async (
+		thread: ThreadMessage[],
+		newMessage: string,
+	): Promise<{ kind: StaffChatKind; request: string }> => {
+		const ago = (at: Date): string => {
+			const minutes = Math.round((Date.now() - at.getTime()) / 60_000);
+			if (minutes < 60) return `hace ${minutes} min`;
+			const hours = Math.round(minutes / 60);
+			return hours < 48 ? `hace ${hours} h` : `hace ${Math.round(hours / 24)} días`;
+		};
+		const chat = thread
+			.map(m => `[${ago(m.at)}] ${m.from.toUpperCase()}: ${truncateText(m.text, 400)}`)
+			.join('\n');
+		try {
+			const response = await this.client.chat.completions.create({
+				model: 'gpt-4o-mini',
+				messages: [
+					{
+						role: 'system',
+						content:
+							'Una tienda de insumos para velas y jabones atiende por WhatsApp. Un vendedor venía hablando con el cliente y ahora contesta una asistente que solo sabe del catálogo (productos, precios, existencias), de la información general de la tienda (dirección, horario, envíos, formas de pago) y de tomar pedidos NUEVOS. No sabe nada de lo que el vendedor acordó, cobró o despachó, y no puede oír audios ni ver imágenes o documentos.\n' +
+							'Lee el chat y clasifica el MENSAJE NUEVO del cliente:\n' +
+							'- "cierre": solo agradece, se despide o da por enterado, y no espera respuesta. Ej: "muchas gracias", "listo, quedo atento", "vale".\n' +
+							'- "confirmar": avisa que ya pagó, o pregunta si su pedido ya salió, cuándo llega o si está listo. Nada más entra aquí.\n' +
+							'- "vendedor": lo demás que depende de lo hablado con el vendedor. Responde a algo que él le preguntó o le pidió (datos, dirección, forma de pago), cambia, agrega o reclama algo del pedido que él está armando o ya cobró, toma un precio que el vendedor le dejó especial o con descuento ("deme dos a ese precio"), habla de una cotización o factura enviada, o no se entiende sin un audio, una imagen o un documento.\n' +
+							'- "continua": se entiende con el chat y la asistente puede resolverlo sola, porque el vendedor aún no armó ningún pedido. Pregunta por el producto del que hablaban ("¿y el de 100 g?") o pide uno que le mostraron con su precio normal, aunque no lo nombre ("sí, deme ese", "quiero dos").\n' +
+							'- "nuevo": no depende del chat anterior. Saluda sin más, o nombra otro producto o pregunta por la tienda. Si pide algo sin decir qué producto, no es esto.\n' +
+							'Si lo que está pendiente entre los dos quedó sin responder y el cliente solo insiste ("¿hola?", "¿entonces?"), clasifica lo pendiente, no la insistencia. Ante la duda entre "continua" y "vendedor", elige "vendedor".\n' +
+							'En "analisis" di en una frase qué estaba pendiente en el chat y qué quiere el cliente. En "seEntiendeSolo" di si alguien que no leyó el chat entendería qué pide el mensaje nuevo: "¿tienen mechas?" o "buenos días" sí; "sí", "deme ese", "quiero dos" o "¿y el grande?" no. En "producto" copia del chat el producto del que habla el mensaje nuevo, con su tamaño si se dijo; vacío si no habla de ninguno. En "pedido" reescribe el mensaje nuevo para alguien que no leyó el chat: en primera persona, nombrando ese producto, con el tamaño y la cantidad que quiere el cliente (en cifras: "2", no "dos"), sin inventar ninguno. Ej: ofrecieron "cera de abejas de 500 g" y dice "sí, deme ese" → "Quiero la cera de abejas de 500 g"; hablaban de "fragancia coco de 20 ml" y dice "¿y la de 1 kilo?" → "¿Qué precio tiene la fragancia coco de 1 kilo?".',
+					},
+					{
+						role: 'user',
+						content: `CHAT:\n${chat}\n\nMENSAJE NUEVO: ${newMessage}`,
+					},
+				],
+				temperature: 0,
+				response_format: {
+					type: 'json_schema',
+					json_schema: {
+						name: 'staff_chat',
+						strict: true,
+						schema: {
+							type: 'object',
+							properties: {
+								analisis: { type: 'string' },
+								seEntiendeSolo: { type: 'boolean' },
+								tipo: { type: 'string', enum: [...STAFF_CHAT_KINDS] },
+								producto: { type: 'string' },
+								pedido: { type: 'string' },
+							},
+							required: ['analisis', 'seEntiendeSolo', 'tipo', 'producto', 'pedido'],
+							additionalProperties: false,
+						},
+					},
+				},
+			});
+			const result = JSON.parse(response.choices[0]?.message?.content ?? '{}') as {
+				seEntiendeSolo?: boolean;
+				tipo?: StaffChatKind;
+				producto?: string;
+				pedido?: string;
+			};
+			let kind = result.tipo ?? 'vendedor';
+			// Un "sí por favor" nunca es una consulta nueva: sigue la del vendedor.
+			if (kind === 'nuevo' && result.seEntiendeSolo === false) {
+				kind = result.producto?.trim() ? 'continua' : 'vendedor';
+			}
+			return {
+				kind,
+				request: (kind === 'continua' && result.pedido?.trim()) || newMessage,
+			};
+		} catch (err) {
+			console.error('[WhatsApp Agent] Could not read the staff chat:', err);
+			return { kind: 'vendedor', request: newMessage };
+		}
+	};
+
+	/**
 	 * Si el cliente quiere `added` en lugar de `removed`, o son dos pedidos aparte: el NLU da
 	 * lo mismo para "cambie la avena por mango" y "quite la avena y agregue un mango", pero
 	 * solo en el primero hereda la cantidad, y no se quita nada si el nuevo no existe.
@@ -1591,6 +1685,10 @@ export class OpenAIService {
 			greetingClean.length > 0 &&
 			greetingClean.split(/\s+/).every(w => GREETING_TOKENS.has(w));
 
+		// Sin datos del cliente y aun así no toca pedírselos: viene de hablar con un
+		// vendedor, a quien pudo dárselos.
+		const isKnownChat = !ctx.knownCustomerName && ctx.askNameAndCity === false;
+
 		if (ctx.isFirstInteraction) {
 			// Primer mensaje de la conversación. Si además es el primero que recibe de
 			// Gema, el código agrega la presentación después (ver introduceGema)
@@ -1605,7 +1703,9 @@ export class OpenAIService {
 				parts.push(
 					ctx.knownCustomerName
 						? `\nEs el PRIMER mensaje de la conversación y el cliente solo envió un saludo. Su nombre en el sistema es "${ctx.knownCustomerName}". Salúdalo de forma natural y breve sin presentarte como Gema. Si parece un nombre de persona (no de empresa), salúdalo usando ÚNICAMENTE su PRIMER NOMBRE (no el apellido) con el honorífico apropiado (Sr./Sra.). Por ejemplo, si el nombre es "Carlos Hernandez", escribe "Sr. Carlos", NO "Sr. Hernandez". ${greetingRule} Termina EXACTAMENTE con esta pregunta de bienvenida, copiada literal: "${welcomeQuestion}". NO la cambies por otra variante. Usa siempre "usted" (nunca "tú").`
-						: '\nEs el PRIMER mensaje de la conversación y el cliente solo envió un saludo; no tenemos sus datos. Salúdalo de forma natural y breve sin presentarte como Gema. Después del saludo pregunta, copiado literal: "¿Me regala su nombre y desde qué ciudad nos escribe?". TERMINA AHÍ. No añadas "¿En qué le puedo ayudar?" ni ninguna otra pregunta adicional. Mensaje MUY CORTO. Usa siempre "usted" (nunca "tú").',
+						: isKnownChat
+							? `\nEl cliente ya venía hablando con la tienda y solo envió un saludo. Salúdalo de forma natural y breve sin presentarte como Gema. ${greetingRule} Termina EXACTAMENTE con esta pregunta, copiada literal: "${welcomeQuestion}". Usa siempre "usted" (nunca "tú").`
+							: '\nEs el PRIMER mensaje de la conversación y el cliente solo envió un saludo; no tenemos sus datos. Salúdalo de forma natural y breve sin presentarte como Gema. Después del saludo pregunta, copiado literal: "¿Me regala su nombre y desde qué ciudad nos escribe?". TERMINA AHÍ. No añadas "¿En qué le puedo ayudar?" ni ninguna otra pregunta adicional. Mensaje MUY CORTO. Usa siempre "usted" (nunca "tú").',
 				);
 			} else {
 				// El cliente tiene una pregunta o solicitud concreta
@@ -1613,6 +1713,11 @@ export class OpenAIService {
 					ctx.knownCustomerName
 						? `\nEs el PRIMER mensaje de la conversación. Su nombre en el sistema es "${ctx.knownCustomerName}". PROHIBIDO preguntar el nombre o la ciudad — ya están registrados en el sistema. Es el PRIMER mensaje y el cliente fue directo a su consulta/pedido. ${firstTurnOpener(ctx.knownCustomerName)} Justo después responde directamente lo que pidió, en el mismo mensaje (sin bloques separados). No añadas preguntas que no correspondan a la consulta. Usa siempre "usted" (nunca "tú").`
 						: `\nEl cliente es nuevo y no tenemos sus datos. Es el PRIMER mensaje y fue directo a su consulta/pedido. ${firstTurnOpener()} Justo después responde directamente lo que pidió, en el mismo mensaje. NUNCA preguntes nombre ni ciudad al INICIO (eso va al final). Usa siempre "usted" (nunca "tú").`,
+				);
+			}
+			if (isKnownChat) {
+				parts.push(
+					'\nEl cliente ya venía hablando con la tienda: PROHIBIDO preguntarle su nombre o su ciudad.',
 				);
 			}
 		} else {
