@@ -31,8 +31,8 @@ export interface WhatsAppLine {
 	officeHoursOnly: boolean;
 	/**
 	 * Números internos a los que la IA nunca responde, sea cual sea el modo:
-	 * el de cualquier línea registrada y los de tienda que reciben las copias
-	 * en PDF. Se calcula una vez conocidas todas las líneas, porque una línea
+	 * el de cualquier línea registrada, los de tienda que reciben las copias
+	 * en PDF y los del equipo. Sus mensajes tampoco se guardan. Se calcula una vez conocidas todas las líneas, porque una línea
 	 * escribiendo a otra no es un cliente.
 	 */
 	denylist: string[];
@@ -114,14 +114,15 @@ for (const line of CONFIGURED_LINES) {
 }
 
 // Los números internos son los mismos para todas las líneas: el de cualquier
-// línea registrada (una línea escribiendo a otra no es un cliente) y los de
-// tienda que reciben las copias en PDF.
+// línea registrada (una línea escribiendo a otra no es un cliente), los de
+// tienda que reciben las copias en PDF y los de las personas del equipo.
 const INTERNAL_PHONES = [
 	...new Set(
 		[
 			...registered.map(line => line.businessPhone),
 			normalizePhone(ENV.SHOP_NOTIFY_CO_PHONE),
 			normalizePhone(ENV.SHOP_NOTIFY_EC_PHONE),
+			...parsePhoneList(ENV.WHATSAPP_INTERNAL_PHONES),
 		].filter(phone => phone.length > 0),
 	),
 ];

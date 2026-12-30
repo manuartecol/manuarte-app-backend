@@ -2,16 +2,15 @@ import { MessageSource } from '../whatsapp-agent/logging/message-log.model';
 import { QueryType } from '../whatsapp-agent/logging/query-log.model';
 
 /**
- * Estado de una conversación. Cada una cae en uno solo, así que los conteos
- * suman el total:
- * - `unanswered`: el último mensaje es del cliente y nadie le respondió.
- * - `inactive`: Gema no estaba activa para el cliente (allowlist o fuera de
- *   horario en el modo solo horario) y no respondió.
- * - `human`: pasó a un vendedor (respondió una persona, el cliente lo pidió o
- *   Gema estaba en pausa porque una persona lo atendía).
- * - `ai`: Gema respondió y no hizo falta un vendedor.
+ * Quién lleva la conversación ahora, según el último que respondió. Cada una cae
+ * en un solo estado, así que los conteos suman el total:
+ * - `unanswered`: el cliente escribió algo que espera respuesta y nadie le ha
+ *   respondido.
+ * - `ai`: la última respuesta fue de Gema.
+ * - `handed_off`: la lleva un vendedor y Gema había participado poco antes.
+ * - `human`: la lleva un vendedor sin que Gema participara.
  */
-export type ConversationState = 'ai' | 'human' | 'unanswered' | 'inactive';
+export type ConversationState = 'ai' | 'handed_off' | 'human' | 'unanswered';
 
 export type StateFilter = ConversationState | 'all';
 
@@ -42,6 +41,8 @@ export interface ConversationSummary {
 	aiCount: number;
 	humanCount: number;
 	documentCount: number;
+	/** Desde cuándo espera el cliente. Solo en `unanswered`. */
+	waitingSince: Date | null;
 	state: ConversationState;
 }
 
@@ -57,9 +58,9 @@ export interface ConversationMessage {
 export interface ConversationStats {
 	conversations: number;
 	ai: number;
+	handed_off: number;
 	human: number;
 	unanswered: number;
-	inactive: number;
 	unansweredQuestions: number;
 	failedDeliveries: number;
 }

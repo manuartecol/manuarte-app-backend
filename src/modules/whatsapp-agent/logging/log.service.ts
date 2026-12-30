@@ -23,6 +23,13 @@ export interface ThreadMessage {
 	isHuman: boolean;
 }
 
+const toThreadMessage = (row: WhatsAppMessageLogModel): ThreadMessage => ({
+	from: row.direction === 'inbound' ? 'cliente' : 'tienda',
+	text: row.text,
+	at: (row as unknown as { createdDate: Date }).createdDate,
+	isHuman: row.source === 'human',
+});
+
 export class WhatsAppLogService {
 	/**
 	 * Si Gema ya le ha respondido a este número en esta línea. Decide si se
@@ -92,12 +99,7 @@ export class WhatsAppLogService {
 			);
 		if (!isWithStaff) return null;
 
-		return rows.reverse().map(r => ({
-			from: r.direction === 'inbound' ? 'cliente' : 'tienda',
-			text: r.text,
-			at: (r as unknown as { createdDate: Date }).createdDate,
-			isHuman: r.source === 'human',
-		}));
+		return rows.reverse().map(toThreadMessage);
 	}
 
 	/**
@@ -190,8 +192,8 @@ export class WhatsAppLogService {
 		countryPrefix: string | null;
 		source?: MessageSource | null;
 		messageId?: string | null;
-	}) {
-		await WhatsAppMessageLogModel.create({
+	}): Promise<string> {
+		const row = await WhatsAppMessageLogModel.create({
 			phoneNumber: data.phoneNumber,
 			botPhoneNumberId: data.botPhoneNumberId,
 			direction: data.direction,
@@ -208,6 +210,31 @@ export class WhatsAppLogService {
 		console.log(
 			`[WhatsAppLogService] Message log saved — direction: ${data.direction}, phone: ${data.phoneNumber}`,
 		);
+		return row.get('id') as string;
+	}
+
+	/** El mensaje no espera respuesta: el panel no lo cuenta como cliente esperando. */
+	async markNoReply(id: string): Promise<void> {
+		await WhatsAppMessageLogModel.update(
+			{ intent: NO_REPLY_INTENT },
+			{ where: { id } },
+		);
+	}
+
+	/** Los últimos mensajes de un chat antes de `beforeId`, en orden. */
+	async getMessagesBefore(
+		phoneNumber: string,
+		botPhoneNumberId: string,
+		beforeId: string,
+	): Promise<ThreadMessage[]> {
+		const rows = await WhatsAppMessageLogModel.findAll({
+			where: { phoneNumber, botPhoneNumberId, id: { [Op.ne]: beforeId } },
+			attributes: ['direction', 'source', 'text', 'createdDate'],
+			order: [['createdDate', 'DESC']],
+			limit: 6,
+			raw: true,
+		});
+		return rows.reverse().map(toThreadMessage);
 	}
 
 	async logQuery(data: {

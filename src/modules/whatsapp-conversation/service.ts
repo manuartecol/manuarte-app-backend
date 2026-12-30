@@ -48,19 +48,25 @@ const escapeLike = (value: string): string => value.replace(/[\\%_]/g, '\\$&');
 const NOT_A_HUMAN_REPLY = `('test_command:resume', 'human_document')`;
 
 /**
+ * Lo que sale hacia el cliente pero lo deja esperando: el aviso de tienda cerrada
+ * y las frases con que Gema lo pasa a un vendedor ("En un momento le respondo").
+ */
+const NOT_A_REPLY = `('off_hours_notice', 'staff_pending', 'ai_unavailable', 'test_command:resume')`;
+
+/** Lo que manda el cliente sin esperar respuesta: un sticker, un "gracias". */
+const NOT_WAITING = `('skipped:no_reply', 'skipped:command')`;
+
+/** Si Gema respondió en este lapso antes del vendedor, la conversación pasó de ella a él. */
+const HANDOFF_WINDOW = `interval '24 hours'`;
+
+/**
  * Conversaciones del rango con su estado. Una conversación existe solo si el
  * cliente escribió dentro del rango: un PDF enviado desde el panel a alguien
  * que no escribió no es una conversación. Se excluyen los números internos
  * (líneas y tiendas que reciben copia de los PDF).
  *
  * El último mensaje y el estado se toman de toda la conversación, no solo del
- * rango: interesa saber si el cliente sigue esperando hoy. El aviso de tienda
- * cerrada y el "En un momento le respondo" no cuentan como respuesta: el cliente
- * sigue esperando a un vendedor. Un sticker o un "gracias" no esperan ninguna.
- *
- * Orden de los estados: primero el cliente sin responder, porque es lo único
- * que hay que atender ya; luego Gema no activa, para que la semana 1 (solo en
- * horario) no infle los traspasos con mensajes que Gema nunca pudo atender.
+ * rango: interesa quién la lleva hoy.
  */
 const conversationsSql = (hasInternal: boolean) => `
 	WITH range_msgs AS (
@@ -80,20 +86,7 @@ const conversationsSql = (hasInternal: boolean) => `
 			COUNT(*) FILTER (
 				WHERE source = 'human' AND COALESCE(intent, '') NOT IN ${NOT_A_HUMAN_REPLY}
 			)::int AS "humanCount",
-			COUNT(*) FILTER (WHERE intent = 'human_document')::int AS "documentCount",
-			COALESCE(BOOL_OR(
-				source = 'ai' AND COALESCE(intent, '') <> 'off_hours_notice'
-			), false) AS ai_replied,
-			COALESCE(BOOL_OR(
-				(source = 'human' AND COALESCE(intent, '') NOT IN ${NOT_A_HUMAN_REPLY})
-				OR intent IN (
-					'human_handoff', 'ai_unavailable', 'skipped:paused', 'staff_pending'
-				)
-			), false) AS handed_off,
-			COALESCE(BOOL_AND(
-				direction <> 'inbound'
-				OR intent IN ('skipped:allowlist', 'skipped:off_hours')
-			), false) AS gema_inactive
+			COUNT(*) FILTER (WHERE intent = 'human_document')::int AS "documentCount"
 		FROM range_msgs
 		GROUP BY "botPhoneNumberId", "phoneNumber"
 		HAVING COUNT(*) FILTER (WHERE direction = 'inbound') > 0
@@ -125,27 +118,55 @@ const conversationsSql = (hasInternal: boolean) => `
 			last.text AS "lastMessageText",
 			last.source AS "lastMessageSource",
 			last."createdDate" AS "lastMessageAt",
+			waiting.since AS "waitingSince",
 			CASE
-				WHEN last.direction = 'inbound' THEN 'unanswered'
-				WHEN NOT c.ai_replied AND c.gema_inactive THEN 'inactive'
-				WHEN c.handed_off THEN 'human'
-				WHEN c.ai_replied THEN 'ai'
+				WHEN waiting.since IS NOT NULL THEN 'unanswered'
+				WHEN reply.by_gema THEN 'ai'
+				WHEN handoff.found THEN 'handed_off'
 				ELSE 'human'
 			END AS state
 		FROM conv c
 		LEFT JOIN customers cu ON cu.phone = c."phoneNumber"
 		CROSS JOIN LATERAL (
-			SELECT m.text, m.source, m.direction, m."createdDate"
+			SELECT m.text, m.source, m."createdDate"
 			FROM whatsapp_message_log m
 			WHERE m."botPhoneNumberId" = c."botPhoneNumberId"
 				AND m."phoneNumber" = c."phoneNumber"
-				AND COALESCE(m.intent, '') NOT IN ('off_hours_notice', 'skipped:no_reply')
-				AND NOT (
-					m.direction = 'outbound' AND COALESCE(m.intent, '') = 'staff_pending'
-				)
+				AND COALESCE(m.intent, '') <> 'off_hours_notice'
 			ORDER BY m."createdDate" DESC
 			LIMIT 1
 		) last
+		LEFT JOIN LATERAL (
+			SELECT m."createdDate" AS at, COALESCE(m.source, 'ai') = 'ai' AS by_gema
+			FROM whatsapp_message_log m
+			WHERE m."botPhoneNumberId" = c."botPhoneNumberId"
+				AND m."phoneNumber" = c."phoneNumber"
+				AND m.direction = 'outbound'
+				AND COALESCE(m.intent, '') NOT IN ${NOT_A_REPLY}
+			ORDER BY m."createdDate" DESC
+			LIMIT 1
+		) reply ON true
+		CROSS JOIN LATERAL (
+			SELECT MIN(m."createdDate") AS since
+			FROM whatsapp_message_log m
+			WHERE m."botPhoneNumberId" = c."botPhoneNumberId"
+				AND m."phoneNumber" = c."phoneNumber"
+				AND m.direction = 'inbound'
+				AND COALESCE(m.intent, '') NOT IN ${NOT_WAITING}
+				AND m."createdDate" > COALESCE(reply.at, '-infinity')
+		) waiting
+		CROSS JOIN LATERAL (
+			SELECT EXISTS (
+				SELECT 1
+				FROM whatsapp_message_log m
+				WHERE m."botPhoneNumberId" = c."botPhoneNumberId"
+					AND m."phoneNumber" = c."phoneNumber"
+					AND m.direction = 'outbound'
+					AND COALESCE(m.source, 'ai') = 'ai'
+					AND COALESCE(m.intent, '') <> 'off_hours_notice'
+					AND m."createdDate" BETWEEN reply.at - ${HANDOFF_WINDOW} AND reply.at
+			) AS found
+		) handoff
 	)
 `;
 
@@ -283,22 +304,22 @@ export class WhatsAppConversationService {
 			`
 			SELECT COUNT(*)::int AS count
 			FROM whatsapp_error_log
-			WHERE context LIKE 'deliveryFailed:%' AND ${RANGE_SQL}
+			WHERE ${this.failedDeliveryWhere(internal.length > 0)}
 			`,
-			{ replacements: bounds, type: QueryTypes.SELECT },
+			{ replacements: { ...bounds, internal }, type: QueryTypes.SELECT },
 		);
 
 		const ai = byState.ai ?? 0;
+		const handedOff = byState.handed_off ?? 0;
 		const human = byState.human ?? 0;
 		const unanswered = byState.unanswered ?? 0;
-		const inactive = byState.inactive ?? 0;
 
 		return {
-			conversations: ai + human + unanswered + inactive,
+			conversations: ai + handedOff + human + unanswered,
 			ai,
+			handed_off: handedOff,
 			human,
 			unanswered,
-			inactive,
 			unansweredQuestions: questions?.count ?? 0,
 			failedDeliveries: deliveries?.count ?? 0,
 		};
@@ -333,8 +354,16 @@ export class WhatsAppConversationService {
 		);
 	};
 
-	failedDeliveries = async (range: DateRange): Promise<FailedDelivery[]> =>
-		sequelize.query<FailedDelivery>(
+	private failedDeliveryWhere = (hasInternal: boolean) => `
+		context LIKE 'deliveryFailed:%' AND ${RANGE_SQL}
+		${hasInternal ? `AND COALESCE("phoneNumber", '') NOT IN (:internal)` : ''}
+	`;
+
+	failedDeliveries = async (
+		range: DateRange,
+	): Promise<FailedDelivery[]> => {
+		const internal = this.internalPhones();
+		return sequelize.query<FailedDelivery>(
 			`
 			SELECT
 				id,
@@ -343,13 +372,14 @@ export class WhatsAppConversationService {
 				"errorMessage",
 				"createdDate"
 			FROM whatsapp_error_log
-			WHERE context LIKE 'deliveryFailed:%' AND ${RANGE_SQL}
+			WHERE ${this.failedDeliveryWhere(internal.length > 0)}
 			ORDER BY "createdDate" DESC
 			LIMIT :limit
 			`,
 			{
-				replacements: { ...rangeBounds(range), limit: DETAIL_LIMIT },
+				replacements: { ...rangeBounds(range), internal, limit: DETAIL_LIMIT },
 				type: QueryTypes.SELECT,
 			},
 		);
+	};
 }

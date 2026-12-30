@@ -72,7 +72,11 @@ import {
 	AiStateService,
 	OffHoursNoticeKind,
 } from './agent-services/ai-state.service';
-import { isAiAllowed, normalizePhone } from './helpers/phone-access';
+import {
+	isAiAllowed,
+	isInternalPhone,
+	normalizePhone,
+} from './helpers/phone-access';
 import {
 	getLineByPhoneNumberId,
 	getRegisteredLines,
@@ -571,6 +575,12 @@ export class WhatsAppAgentService {
 			return;
 		}
 
+		// Conversación del equipo, no de un cliente: ni se guarda ni se traza.
+		if (isInternalPhone(line, phoneNumber)) {
+			console.log('[WhatsApp Agent] Message from an internal number, ignoring.');
+			return;
+		}
+
 		if (timestamp) {
 			const ageMs = Date.now() - Number(timestamp) * 1000;
 			const MAX_AGE_MS = 5 * 60 * 1000; // 5 minutos
@@ -630,7 +640,7 @@ export class WhatsAppAgentService {
 			console.log(
 				`[WhatsApp Agent] AI not enabled for ${phoneNumber} (${access.reason}), leaving it to human attention.`,
 			);
-			this.logInbound(
+			this.logForStaff(
 				line,
 				phoneNumber,
 				content,
@@ -674,7 +684,7 @@ export class WhatsAppAgentService {
 			console.log(
 				`[WhatsApp Agent] Conversation with ${phoneNumber} is handled by a human, skipping AI.`,
 			);
-			this.logInbound(
+			this.logForStaff(
 				line,
 				phoneNumber,
 				content,
@@ -691,7 +701,7 @@ export class WhatsAppAgentService {
 			const isReceipt =
 				!!mediaId &&
 				(step === 'awaiting_receipt' || step === 'awaiting_payment_confirmation');
-			this.logInbound(
+			this.logForStaff(
 				line,
 				phoneNumber,
 				isReceipt
@@ -787,10 +797,9 @@ export class WhatsAppAgentService {
 
 		// Las notificaciones de pedido que el propio bot envía a las tiendas
 		// también generan echo: no son una intervención sobre un cliente.
-		const access = isAiAllowed(line, customerPhone);
-		if (!access.allowed && access.reason === 'denylist') {
+		if (isInternalPhone(line, customerPhone)) {
 			console.log(
-				`[WhatsApp Agent] Echo addressed to an internal number (${customerPhone}), ignoring.`,
+				'[WhatsApp Agent] Echo addressed to an internal number, ignoring.',
 			);
 			return;
 		}
@@ -893,6 +902,7 @@ export class WhatsAppAgentService {
 
 		try {
 			await this.aiStateService.registerSelfSend(messageId);
+			if (isInternalPhone(line, customerPhone)) return;
 			await this.handOverToHuman(line, customerPhone);
 			console.log(
 				`[WhatsApp Agent] Staff sent a document to ${customerPhone} on line ${line.isoCode}; pausing AI.`,
@@ -1057,6 +1067,45 @@ export class WhatsAppAgentService {
 			.catch(err =>
 				console.error('[WhatsApp Agent] Error saving inbound log:', err),
 			);
+	};
+
+	/**
+	 * Registra un mensaje que Gema no va a contestar y le queda a un vendedor. Si es
+	 * una despedida, después se marca para que el panel no lo muestre como cliente
+	 * esperando; primero se guarda, para no perderlo si el modelo falla.
+	 */
+	private logForStaff = (
+		line: WhatsAppLine,
+		phoneNumber: string,
+		text: string,
+		intent: string,
+		messageId: string | null,
+	): void => {
+		const save = async () => {
+			const id = await this.logService.logMessage({
+				phoneNumber,
+				botPhoneNumberId: line.phoneNumberId,
+				direction: 'inbound',
+				text,
+				intent,
+				countryPrefix: this.countryPrefixOf(phoneNumber),
+				source: 'customer',
+				messageId,
+			});
+			// Un audio o una foto ("[audio]") siempre los debe ver alguien.
+			if (text.startsWith('[')) return;
+			const thread = await this.logService.getMessagesBefore(
+				phoneNumber,
+				line.phoneNumberId,
+				id,
+			);
+			if (!(await this.openai.expectsReply(thread, text))) {
+				await this.logService.markNoReply(id);
+			}
+		};
+		save().catch(err =>
+			console.error('[WhatsApp Agent] Error saving inbound log:', err),
+		);
 	};
 
 	/**
@@ -2038,7 +2087,8 @@ export class WhatsAppAgentService {
 				botPhoneNumberId,
 				direction: 'outbound',
 				text: handlerSentOwnMessage ? (session.lastBotMessage ?? '') : replyText,
-				intent: null,
+				// "Le comunico con un asesor" no lo atiende: sigue esperando a uno.
+				intent: intent === 'human_handoff' ? STAFF_PENDING_INTENT : null,
 				countryPrefix,
 			})
 			.catch(err => {

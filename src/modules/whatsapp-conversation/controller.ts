@@ -9,9 +9,9 @@ const DEFAULT_RANGE_DAYS = 7;
 const STATE_FILTERS: StateFilter[] = [
 	'all',
 	'ai',
+	'handed_off',
 	'human',
 	'unanswered',
-	'inactive',
 ];
 const MAX_SEARCH_LENGTH = 100;
 

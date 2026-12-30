@@ -20,6 +20,10 @@ export function parsePhoneList(raw: string | null | undefined): string[] {
 	return [...new Set(normalized)];
 }
 
+/** Si el número es del equipo o de otra línea, y no de un cliente. */
+export const isInternalPhone = (line: WhatsAppLine, phone: string): boolean =>
+	line.denylist.includes(normalizePhone(phone));
+
 export type AiAccessDecision =
 	| { allowed: true }
 	| { allowed: false; reason: 'denylist' | 'allowlist' };
@@ -28,8 +32,8 @@ export type AiAccessDecision =
  * Decide si la IA puede responder a un número en una línea concreta.
  *
  * La denylist es permanente e independiente del modo de pruebas: la resuelve
- * el registro de líneas e incluye el número de cualquier línea y los de tienda
- * que reciben copia de las cotizaciones y facturas en PDF. Sin ella, la réplica
+ * el registro de líneas e incluye el número de cualquier línea, los de tienda
+ * que reciben copia de las cotizaciones y facturas en PDF y los del equipo. Sin ella, la réplica
  * de un vendedor se trataría como la de un cliente cualquiera.
  */
 export function isAiAllowed(
@@ -38,7 +42,7 @@ export function isAiAllowed(
 ): AiAccessDecision {
 	const phone = normalizePhone(customerPhone);
 
-	if (line.denylist.includes(phone)) {
+	if (isInternalPhone(line, phone)) {
 		return { allowed: false, reason: 'denylist' };
 	}
 

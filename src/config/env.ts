@@ -136,6 +136,12 @@ export const ENV = {
 	// forma parte de la denylist del agente: la IA nunca le responde.
 	SHOP_NOTIFY_CO_PHONE: process.env.SHOP_NOTIFY_CO_PHONE ?? '',
 	SHOP_NOTIFY_EC_PHONE: process.env.SHOP_NOTIFY_EC_PHONE ?? '',
+	/**
+	 * Personas del equipo que escriben a una línea, separadas por comas y con
+	 * indicativo. No son clientes: la IA no les responde, sus mensajes no se
+	 * guardan y no salen en el panel.
+	 */
+	WHATSAPP_INTERNAL_PHONES: process.env.WHATSAPP_INTERNAL_PHONES ?? '',
 
 	// ── Pagos ────────────────────────────────────────────────────────────────
 	BOLD_API_KEY: process.env.BOLD_API_KEY ?? '',

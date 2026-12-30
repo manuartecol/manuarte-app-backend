@@ -9,6 +9,9 @@ import {
 	CONVERSATION_HISTORY_MESSAGE_MAX_CHARS,
 } from './constants';
 
+/** Lo que hace un cliente que no espera respuesta. Ver `expectsReply`. */
+const CLOSING_KINDS = ['agradece', 'enterado', 'aplaza', 'nada_mas'] as const;
+
 /** Ver `readStaffChat`. */
 const STAFF_CHAT_KINDS = [
 	'cierre',
@@ -1246,6 +1249,69 @@ export class OpenAIService {
 			return (JSON.parse(raw) as { tipo?: string }).tipo !== 'cambia';
 		} catch (err) {
 			console.error('[WhatsApp Agent] Could not relate off-hours messages:', err);
+			return true;
+		}
+	};
+
+	/**
+	 * Si el cliente espera que le contesten, o solo agradece, se despide o da por
+	 * enterado. Ante un fallo, true: es peor esconder del panel a quien sigue esperando.
+	 */
+	expectsReply = async (
+		thread: ThreadMessage[],
+		newMessage: string,
+	): Promise<boolean> => {
+		const chat = thread
+			.map(m => `${m.from.toUpperCase()}: ${truncateText(m.text, 300)}`)
+			.join('\n');
+		try {
+			const response = await this.client.chat.completions.create({
+				model: 'gpt-4o-mini',
+				messages: [
+					{
+						role: 'system',
+						content:
+							'Un cliente habla por WhatsApp con el vendedor de una tienda. Lee el chat y di qué hace el cliente con su MENSAJE NUEVO:\n' +
+							'- "agradece": agradece, bendice, se despide o devuelve un buen deseo.\n' +
+							'- "enterado": acusa recibo de algo que el vendedor le informó o le prometió ("el pedido sale mañana", "ya le envío la guía", "mañana le confirmo"): "ok", "vale", "dale", "listo, quedo atento", "👍".\n' +
+							'- "aplaza": dice que lo pensará o que él avisa después.\n' +
+							'- "nada_mas": dice que no quiere nada más, o que todo le llegó bien.\n' +
+							'- "acepta": dice que sí, elige o confirma algo que el vendedor le preguntó, le propuso o le ofreció ("¿se lo separo?", "¿le envío el QR?", "¿le armo el pedido?"), aunque solo diga "ok", "dale" o "listo".\n' +
+							'- "da_un_dato": responde con un dato que le pidieron.\n' +
+							'- "pide_o_pregunta": pregunta, pide, reclama, avisa que pagó, saluda para empezar o insiste. También si agradece y además pide algo.\n' +
+							'En "ultimoDelVendedor" di primero si el último mensaje del vendedor es una "pregunta" (o propuesta que espera un sí) o "informa".',
+					},
+					{
+						role: 'user',
+						content: `CHAT:\n${chat || '(sin mensajes)'}\n\nMENSAJE NUEVO: ${newMessage}`,
+					},
+				],
+				temperature: 0,
+				response_format: {
+					type: 'json_schema',
+					json_schema: {
+						name: 'expects_reply',
+						strict: true,
+						schema: {
+							type: 'object',
+							properties: {
+								ultimoDelVendedor: { type: 'string', enum: ['pregunta', 'informa', 'no_hay'] },
+								tipo: { type: 'string', enum: [...CLOSING_KINDS, 'acepta', 'da_un_dato', 'pide_o_pregunta'] },
+							},
+							required: ['ultimoDelVendedor', 'tipo'],
+							additionalProperties: false,
+						},
+					},
+				},
+			});
+			const { ultimoDelVendedor, tipo } = JSON.parse(
+				response.choices[0]?.message?.content ?? '{}',
+			) as { ultimoDelVendedor?: string; tipo?: string };
+			// Un "ok" a una pregunta no es darse por enterado: la está aceptando.
+			if (tipo === 'enterado' && ultimoDelVendedor === 'pregunta') return true;
+			return !CLOSING_KINDS.some(kind => kind === tipo);
+		} catch (err) {
+			console.error('[WhatsApp Agent] Could not tell if a reply is expected:', err);
 			return true;
 		}
 	};
