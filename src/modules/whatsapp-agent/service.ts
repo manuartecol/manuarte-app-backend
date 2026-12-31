@@ -8,13 +8,19 @@ import {
 } from './logging/log.service';
 import { CountryService } from './agent-services/country.service';
 import { MediaHandlerService } from './agent-services/media-handler.service';
-import { OpenAIService, NLUIntent } from './openai.service';
+import {
+	OpenAIService,
+	NLUIntent,
+	stripClosingQuestion,
+	type StaffMatter,
+} from './openai.service';
 import { PaymentLinkService } from './payment-link.service';
 import { ProductSearchService } from './agent-services/product-search.service';
 import { FlowsService } from './agent-services/flows.service';
 import {
 	AiUnavailableError,
 	getTimeGreeting,
+	isLunchBreak,
 	isStaffAvailable,
 	isWithinClosingGrace,
 	isWithinOfficeHours,
@@ -22,6 +28,8 @@ import {
 	nextOpeningPhrase,
 	normalizeText,
 	truncateText,
+	stemTerm,
+	PRODUCT_FAMILY_WORDS,
 } from './utils';
 import { QuoteService } from '../quote/service';
 import { QuoteModel } from '../quote/model';
@@ -54,6 +62,7 @@ import {
 	WebhookStatus,
 	WebhookValue,
 	CartItem,
+	ProductListEntry,
 } from './types';
 import {
 	isExplicitHumanRequest,
@@ -63,13 +72,18 @@ import { getSession, saveSession } from './session.store';
 import {
 	detectRequestedMeasure,
 	leadingQuantity,
+	correctedQuantity,
+	quantityOfOnlyOption,
+	fuzzyWordMatch,
 	allHintWordsMatch,
 	isPresentationQuestion,
 	statesQuantityBesidesSelection,
+	variantAmountIn,
 } from './helpers/product-helpers';
 import { introduceGema } from './helpers/introduction';
 import {
 	AiStateService,
+	type PauseReason,
 	OffHoursNoticeKind,
 } from './agent-services/ai-state.service';
 import {
@@ -111,6 +125,89 @@ const STAFF_PENDING_REPLY = {
 	vendedor: 'En un momento le respondo.',
 	media: 'Permítame un momento y le respondo.',
 };
+/** Lo que dice en lugar de esas frases si la tienda está en el almuerzo. */
+const LUNCH_REPLY = 'Ahora están en almuerzo, le respondemos desde la 1 p. m.';
+
+/** Mensajes con que arma el pedido: se atienden aunque además haya que pasarlo al vendedor. */
+const ORDER_INTENTS = new Set(['edit_cart', 'multi_product_add', 'select_product']);
+
+/**
+ * El mensaje puede traer datos del cliente (cédula, dirección): vale la pena leerlos
+ * aparte aunque Gema no los haya pedido. Solo evita la lectura en los mensajes cortos.
+ */
+const mayCarryCustomerData = (text: string): boolean =>
+	text.length > 100 || /#|\d[\d.\s-]{5,}\d/.test(text);
+
+/** La opción de la lista que señaló por su número o su medida, si es del producto que dijo el NLU. */
+const pickedFromList = (
+	list: ProductListEntry[],
+	change: { action: string; product?: string; variant?: string },
+	normalizedText: string,
+): { product: string; variant: string } | undefined => {
+	if (change.action !== 'new' || !change.product || change.variant) return undefined;
+	const own = list.filter(e => allHintWordsMatch(change.product!, `${e.name} ${e.variants.map(v => v.name).join(' ')}`));
+	const measure = detectRequestedMeasure(normalizedText);
+	if (measure) {
+		const fits = own.flatMap(e =>
+			e.variants
+				.filter(v => variantAmountIn(v.name, measure.dimension) === measure.base)
+				.map(v => ({ product: e.name, variant: v.name })),
+		);
+		return fits.length === 1 ? fits[0] : undefined;
+	}
+	// Solo si lo señala ("la 2", "opción 2"): en "agrégueme 2" el número es la cantidad
+	const index = normalizedText.match(
+		/^\D*\b(?:la|el|opcion|numero)\s+(\d{1,2})\b\D*$/,
+	)?.[1];
+	const entry = index ? list[Number(index) - 1] : undefined;
+	return entry && own.includes(entry) && entry.variants.length === 1
+		? { product: entry.name, variant: entry.variants[0].name }
+		: undefined;
+};
+
+/** "La 1 porfa", "1 y 3": los números de opción, si el mensaje no dice nada más. */
+const optionNumbers = (normalizedText: string, options: number): number[] => {
+	const words = normalizedText.split(/[^a-z0-9ñ]+/).filter(Boolean);
+	const numbers = words.filter(w => /^\d{1,2}$/.test(w)).map(Number);
+	const isOnlyNumbers = words.every(w => /^\d{1,2}$/.test(w) || OPTION_WORDS.has(w));
+	return isOnlyNumbers && numbers.every(n => n >= 1 && n <= options) ? numbers : [];
+};
+/** "La de 1 kg", "la caja": solo señala una presentación; no pide quitar ni cambiar nada. */
+const onlyPicksSize = (normalizedText: string): boolean =>
+	normalizedText
+		.split(/[^a-z0-9ñ]+/)
+		.filter(Boolean)
+		.every(w => /^\d+(?:kg|g|gr|ml|lt|l)?$/.test(w) || OPTION_WORDS.has(w) || SIZE_WORDS.has(w));
+const SIZE_WORDS = new Set(
+	'de un una kg kilo kilos g gr gramos ml mililitros l lt litro litros caja bloque bulto unidad x'.split(' '),
+);
+const OPTION_WORDS = new Set(
+	'la el las los opcion opciones numero y e si dale por favor porfa gracias'.split(' '),
+);
+
+/** true si, quitando los datos que se leyeron, en el mensaje queda algo más que etiquetas. */
+const saysMoreThan = (text: string, data: string[]): boolean => {
+	const flat = (s: string) => normalizeText(s).replace(/\s+/g, '');
+	const known = data.map(flat);
+	return normalizeText(text.replace(/(\d)[.\s](?=\d{3})/g, '$1'))
+		.split(/\s+/)
+		.some(w => w.length > 2 && !DATA_LABELS.has(w) && !known.some(k => k.includes(w)));
+};
+const DATA_LABELS = new Set([
+	'nombre',
+	'cedula',
+	'nit',
+	'direccion',
+	'telefono',
+	'celular',
+	'ciudad',
+	'mis',
+	'datos',
+	'para',
+	'son',
+	'las',
+	'los',
+]);
 
 /** Tiempo en que el cliente siente que sigue en la misma charla con la tienda. */
 const SAME_CHAT_MS = 24 * 60 * 60 * 1000;
@@ -185,6 +282,7 @@ export class WhatsAppAgentService {
 	): string => {
 		const isoCode = getLineByPhoneNumberId(botPhoneNumberId)?.isoCode;
 		let body: string;
+		if (isLunchBreak(isoCode)) return LUNCH_REPLY;
 		if (isStaffAvailable(isoCode)) {
 			body = 'en un momento le atendemos.';
 		} else {
@@ -257,6 +355,21 @@ export class WhatsAppAgentService {
 			.catch(() => {});
 	};
 
+	/** Cuándo le van a contestar, si el cliente pidió un vendedor y no hay quien atienda ya. */
+	private handoffNote = (botPhoneNumberId: string): string =>
+		isLunchBreak(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
+			? `\n\n${LUNCH_REPLY}`
+			: this.offHoursHandoffNote(botPhoneNumberId);
+
+	/** La frase con que Gema deja la conversación al vendedor, según la hora. */
+	private staffPendingReply = (
+		botPhoneNumberId: string,
+		kind: keyof typeof STAFF_PENDING_REPLY,
+	): string =>
+		isLunchBreak(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
+			? LUNCH_REPLY
+			: STAFF_PENDING_REPLY[kind];
+
 	private offHoursHandoffNote = (botPhoneNumberId: string): string =>
 		isStaffAvailable(getLineByPhoneNumberId(botPhoneNumberId)?.isoCode)
 			? ''
@@ -306,10 +419,24 @@ export class WhatsAppAgentService {
 		phoneNumber: string,
 	): Promise<void> => {
 		const session = await getSession(botPhoneNumberId, phoneNumber);
-		if (!session.pendingPurchaseFlow && !session.pendingQuoteFlow) return;
+		if (
+			!session.pendingPurchaseFlow &&
+			!session.pendingQuoteFlow &&
+			!session.openOrder &&
+			!session.checkoutAfterAnswer &&
+			!session.awaitsOrderAnswer &&
+			!session.pendingChoiceQty
+		) {
+			return;
+		}
 
 		session.pendingPurchaseFlow = null;
 		session.pendingQuoteFlow = null;
+		// Tampoco lo que Gema le había preguntado: un "sí" al vendedor no es para ella
+		session.openOrder = undefined;
+		session.checkoutAfterAnswer = undefined;
+		session.awaitsOrderAnswer = undefined;
+		session.pendingChoiceQty = null;
 		await saveSession(botPhoneNumberId, phoneNumber, session);
 		console.log(
 			`[WhatsApp Agent] Cleared in-flight flows for ${phoneNumber}: the conversation moved to a human.`,
@@ -326,7 +453,10 @@ export class WhatsAppAgentService {
 	private cityService = new CityService(CityModel);
 	private countryService = new CountryService(this.logService);
 	private aiStateService = new AiStateService();
-	private productSearchService = new ProductSearchService(this.logService);
+	private productSearchService = new ProductSearchService(
+		this.logService,
+		this.openai,
+	);
 	private flowsService = new FlowsService(
 		this.openai,
 		this.customerService,
@@ -369,6 +499,8 @@ export class WhatsAppAgentService {
 			this.billingService,
 			this.aiStateService,
 			this.leaveMediaToStaff,
+			this.openai,
+			this.leaveReceiptToStaff,
 		);
 		this.intentHandlerService = new IntentHandlerService(
 			this.openai,
@@ -1190,6 +1322,7 @@ export class WhatsAppAgentService {
 		botPhoneNumberId: string,
 		received: string,
 		reply: string,
+		reason: PauseReason = 'staff_pending',
 	): Promise<void> => {
 		const line = getLineByPhoneNumberId(botPhoneNumberId);
 		if (!line) return;
@@ -1202,7 +1335,7 @@ export class WhatsAppAgentService {
 			await this.aiStateService.pause(
 				botPhoneNumberId,
 				phoneNumber,
-				'staff_pending',
+				reason,
 			);
 		}
 		await this.clearInFlightFlows(botPhoneNumberId, phoneNumber);
@@ -1244,8 +1377,36 @@ export class WhatsAppAgentService {
 			botPhoneNumberId,
 			label,
 			isStranger
-				? introduceGema(STAFF_PENDING_REPLY.media, getTimeGreeting())
-				: STAFF_PENDING_REPLY.media,
+				? introduceGema(this.staffPendingReply(botPhoneNumberId, 'media'), getTimeGreeting())
+				: this.staffPendingReply(botPhoneNumberId, 'media'),
+		);
+	};
+
+	/**
+	 * Un comprobante que Gema no pudo facturar. El cliente pudo haber pagado: se le
+	 * dice que llegó, sin darle el pago por confirmado, y queda registrado el motivo.
+	 */
+	private leaveReceiptToStaff = async (
+		phoneNumber: string,
+		botPhoneNumberId: string,
+		error: unknown,
+	): Promise<void> => {
+		await this.logService
+			.logError({ context: 'receipt', error, phoneNumber, botPhoneNumberId })
+			.catch(e => console.error('[WhatsApp Agent] Failed to save error log:', e));
+
+		const label = '[Comprobante de pago por revisar]';
+		const line = getLineByPhoneNumberId(botPhoneNumberId);
+		if (line && (await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber))) {
+			this.logInbound(line, phoneNumber, label, 'skipped:paused', null);
+			return;
+		}
+		await this.leaveToStaff(
+			phoneNumber,
+			botPhoneNumberId,
+			label,
+			'Recibimos su comprobante, gracias. Permítame y lo confirmo.',
+			'receipt_review',
 		);
 	};
 
@@ -1335,7 +1496,7 @@ export class WhatsAppAgentService {
 				phoneNumber,
 				botPhoneNumberId,
 				receivedText,
-				STAFF_PENDING_REPLY[staffChat.kind],
+				this.staffPendingReply(botPhoneNumberId, staffChat.kind),
 			);
 			return;
 		}
@@ -1384,7 +1545,7 @@ export class WhatsAppAgentService {
 				phoneNumber,
 				botPhoneNumberId,
 				receivedText,
-				STAFF_PENDING_REPLY.media,
+				this.staffPendingReply(botPhoneNumberId, 'media'),
 			);
 			return;
 		}
@@ -1492,7 +1653,7 @@ export class WhatsAppAgentService {
 			logInterceptedInbound('human_handoff');
 			const handoffReply =
 				'Con gusto le comunico con una persona del equipo. Dejo aquí la conversación para que le atiendan. 🙌' +
-				this.offHoursHandoffNote(botPhoneNumberId);
+				this.handoffNote(botPhoneNumberId);
 
 			session.lastBotMessage = handoffReply;
 			await saveSession(botPhoneNumberId, phoneNumber, session);
@@ -1522,14 +1683,27 @@ export class WhatsAppAgentService {
 
 		// ── Interceptor: flujo de compra activo ──
 		if (session.pendingPurchaseFlow) {
-			const purchaseReply = await this.flowsService.handlePurchaseFlowStep(
-				phoneNumber,
-				botPhoneNumberId,
-				text,
-				normalizedText,
-				session,
-				countryInfo,
-			);
+			let purchaseReply: string | null;
+			try {
+				purchaseReply = await this.flowsService.handlePurchaseFlowStep(
+					phoneNumber,
+					botPhoneNumberId,
+					text,
+					normalizedText,
+					session,
+					countryInfo,
+				);
+			} catch (err) {
+				if (!(err instanceof AiUnavailableError)) throw err;
+				await this.handleAiUnavailable(
+					phoneNumber,
+					botPhoneNumberId,
+					session,
+					receivedText,
+					err,
+				);
+				return;
+			}
 			if (purchaseReply !== null) {
 				logInterceptedInbound('purchase_flow');
 				// Cadena vacía: handlePurchaseFlowStep ya envió todo en un solo
@@ -1560,14 +1734,27 @@ export class WhatsAppAgentService {
 
 		// ── Interceptor: flujo de cotización activo ──
 		if (session.pendingQuoteFlow) {
-			const quoteReply = await this.flowsService.handleQuoteFlowStep(
-				phoneNumber,
-				botPhoneNumberId,
-				text,
-				normalizedText,
-				session,
-				countryInfo,
-			);
+			let quoteReply: string | null;
+			try {
+				quoteReply = await this.flowsService.handleQuoteFlowStep(
+					phoneNumber,
+					botPhoneNumberId,
+					text,
+					normalizedText,
+					session,
+					countryInfo,
+				);
+			} catch (err) {
+				if (!(err instanceof AiUnavailableError)) throw err;
+				await this.handleAiUnavailable(
+					phoneNumber,
+					botPhoneNumberId,
+					session,
+					receivedText,
+					err,
+				);
+				return;
+			}
 			if (quoteReply !== null) {
 				logInterceptedInbound('quote_flow');
 				session.lastBotMessage = quoteReply;
@@ -1671,6 +1858,9 @@ export class WhatsAppAgentService {
 		let aiPaymentMethod: 'card' | 'nequi' | 'transfer' | undefined;
 		let aiSecondaryIntent: NLUIntent | undefined;
 		let asksPresentation = false;
+		let staffMatter: StaffMatter = 'ninguno';
+		let bringsOnlyData = false;
+		let declinesPending = false;
 
 		try {
 			const activeProductsList = hasActiveList
@@ -1686,7 +1876,42 @@ export class WhatsAppAgentService {
 					})
 				: undefined;
 
-			const nluResult = await this.openai.detectIntentWithAI(
+			// Van a la par con el NLU para no sumar espera
+			// "¿Le incluyo algo de esto o seguimos sin eso?": un "sin eso" no puede agregarlo
+			const pendingAnswerRead =
+				session.awaitsOrderAnswer && (session.openOrder || session.checkoutAfterAnswer)
+					? this.openai.readPendingAnswer(text, session.lastBotMessage ?? '')
+					: Promise.resolve(null);
+			const staffMatterRead = this.openai.readStaffMatter(
+				text,
+				session.conversationHistory,
+			);
+			const givenDataRead =
+				!session.pendingPurchaseFlow &&
+				!session.pendingQuoteFlow &&
+				(isFirstInteraction || mayCarryCustomerData(text))
+					? this.openai
+							.extractOrderData(text, session.lastBotMessage)
+							.then(({ onlyData, ...read }) => {
+								// "¿Hacen envíos a Cartagena?" no dice que viva allá
+								const data = read.location ? read : { ...read, city: undefined };
+								const given = Object.entries(data).filter(([, v]) => !!v);
+								if (given.length === 0) return;
+								session.givenData = {
+									...session.givenData,
+									...Object.fromEntries(given),
+								};
+								session.collectedCustomerName ??= data.fullName;
+								if (data.fullName) session.awaitingNameAndCity = false;
+								bringsOnlyData =
+									!!(data.dni || data.location) &&
+									(onlyData || !saysMoreThan(text, given.map(([, v]) => String(v))));
+							})
+							.catch(err =>
+								console.warn('[WhatsApp Agent] Could not read customer data:', err),
+							)
+					: Promise.resolve();
+			const nluRead = this.openai.detectIntentWithAI(
 				text,
 				hasActiveList,
 				activeProductsList,
@@ -1697,10 +1922,22 @@ export class WhatsAppAgentService {
 				// otra" o "quita la vainilla" mientras espera el comprobante.
 				session.cart?.length
 					? session.cart
-					: (session.pendingPurchaseFlow?.items ?? session.cart),
+					: (session.pendingPurchaseFlow?.items ??
+						(session.lastQuoteId ? session.quotedCart : undefined) ??
+						session.cart),
 				session.lastBotMessage,
 				session.conversationHistory,
 			);
+			// Todas juntas: si una falla sola antes de esperarla, Node cierra el proceso
+			const [nluResult, matter, pendingAnswer] = await Promise.all([
+				nluRead,
+				staffMatterRead,
+				pendingAnswerRead,
+				givenDataRead,
+			]);
+			// "Ya hice el pago" del pedido que armó con Gema no es un pedido de antes
+			staffMatter =
+				matter === 'pedido_hecho' && session.pendingPurchaseFlow ? 'ninguno' : matter;
 
 			const primaryIntent = nluResult.primary;
 			aiSearchQuery = primaryIntent.searchQuery;
@@ -1765,6 +2002,9 @@ export class WhatsAppAgentService {
 				session.pendingChoiceQty &&
 				!asksPresentation &&
 				(session.lastProductList?.length ?? 0) === 1 &&
+				session.pendingChoiceQty.variantIds.includes(
+					session.lastProductList![0].variants[0]?.variantId,
+				) &&
 				(reAsksOffered ||
 					(['affirmation', 'purchase_intent', 'product_followup', 'greeting'].includes(
 						intent,
@@ -1773,6 +2013,60 @@ export class WhatsAppAgentService {
 			) {
 				intent = 'select_product';
 				aiSelectionIndexes = [1];
+			}
+
+			const said = normalizedText.split(/[^a-z0-9ñ]+/).filter(w => w.length > 2);
+			const isNamed = (product?: string): boolean => {
+				const words = normalizeText(product ?? '')
+					.split(/[^a-z0-9ñ]+/)
+					.filter(w => w.length > 2 && !/^\d/.test(w));
+				// "Fragancia de coco" no nombra la de vainilla
+				const own = words.filter(w => !PRODUCT_FAMILY_WORDS.has(stemTerm(w)));
+				return (own.length > 0 ? own : words).some(w => said.some(s => fuzzyWordMatch(s, w)));
+			};
+			// "No, y quíteme la vainilla": además cambia algo que ya lleva
+			const changesOrder = !!aiChanges?.some(
+				c =>
+					c.action !== 'new' &&
+					isNamed(c.product) &&
+					(session.cart ?? []).some(i =>
+						allHintWordsMatch(c.product!, `${i.productName} ${i.variantName ?? ''}`),
+					),
+			);
+			if (pendingAnswer === 'seguir') {
+				declinesPending = true;
+				// "Ya no quiero nada, cancele todo" no es seguir sin eso
+				if (!changesOrder && !['cancel_order', 'human_handoff', 'complaint'].includes(intent)) {
+					intent = 'order_complete';
+					aiSecondaryIntent = undefined;
+				}
+			} else if (
+				pendingAnswer === 'incluir' &&
+				['affirmation', 'purchase_intent', 'order_complete', 'greeting'].includes(intent) &&
+				!aiSelectionIndexes?.length &&
+				session.pendingChoiceQty?.isOneEach
+			) {
+				intent = 'affirmation';
+			} else if (pendingAnswer === 'incluir' && intent !== 'select_product') {
+				if (!ORDER_INTENTS.has(intent)) intent = 'which_pending';
+			}
+
+			// "La de 1 kg" de la transparente: el NLU a veces quitaba la blanca que ya llevaba.
+			// Cambiar de presentación el mismo producto sí es un cambio.
+			if (intent === 'edit_cart' && (aiChanges?.length ?? 0) > 1 && onlyPicksSize(normalizedText)) {
+				const added = aiChanges!.filter(c => c.action === 'new' && c.product);
+				aiChanges = aiChanges!.filter(
+					c =>
+						c.action === 'new' ||
+						added.some(a => allHintWordsMatch(a.product!, c.product ?? '')),
+				);
+			}
+			// "La 1 porfa" o "la de 1 kg" sobre la lista: el NLU dice cuál producto es, pero al
+			// escribirlo como agregado nuevo se come la presentación y se le volvía a preguntar
+			if (intent === 'edit_cart' && aiChanges?.length === 1 && hasActiveList) {
+				const [change] = aiChanges;
+				const listed = pickedFromList(session.lastProductList ?? [], change, normalizedText);
+				if (listed) aiChanges = [{ ...change, ...listed }];
 			}
 
 			// "Factúrame X" es un pedido, no una cotización. El NLU lo confunde aunque
@@ -1799,6 +2093,103 @@ export class WhatsAppAgentService {
 				if (leadingQty !== null) aiQuantity = leadingQty;
 			}
 
+			// "5 fragancia mango 20 ml": el NLU a veces devuelve 1. Si el producto viene
+			// repetido, el NLU ya separó las unidades.
+			for (const [i, p] of (aiProductList ?? []).entries()) {
+				if (aiProductList!.some((o, j) => j !== i && o.productHint === p.productHint)) continue;
+				p.quantity = correctedQuantity(normalizedText, p.productHint, p.quantity);
+			}
+			for (const [i, c] of (aiChanges ?? []).entries()) {
+				if (c.action !== 'new' || !c.product) continue;
+				if (aiChanges!.some((o, j) => j !== i && o.product === c.product)) continue;
+				c.quantity = correctedQuantity(normalizedText, c.product, c.quantity ?? 1);
+			}
+
+			// "Sí" o "sin la arcilla" después de un pedido: el NLU a veces repite lo que ya
+			// se agregó y se cobraba dos veces. Sumar algo que ya lleva exige que lo diga.
+			const asksForMore =
+				/\b(?:otr[oa]s?|mas)\b/.test(normalizedText) ||
+				statesQuantityBesidesSelection(normalizedText, []) ||
+				session.pendingStockConfirmQty !== undefined;
+			const namesAnother = !!aiChanges?.some(c => isNamed(c.product));
+			if (intent === 'edit_cart' && aiChanges?.length && (!asksForMore || namesAnother)) {
+				const real = aiChanges.filter(c => {
+					const isRepeated =
+						c.action === 'increase' ||
+						(c.action === 'new' &&
+							!!c.product &&
+							(session.cart?.length
+								? session.cart
+								: (session.pendingPurchaseFlow?.items ?? [])
+							).some(i =>
+								allHintWordsMatch(c.product!, `${i.productName} ${i.variantName ?? ''}`),
+							));
+					// "No, deme 2 de coco" le dice no a lo ofrecido, no a lo que ya lleva
+					const isUnrelated =
+						!!pendingAnswer && namesAnother && (c.action === 'remove' || c.action === 'set');
+					return !(isRepeated || isUnrelated) || isNamed(c.product);
+				});
+				if (real.length < aiChanges.length) {
+					console.log('[WhatsApp Agent] Dropped repeated additions the customer did not ask for');
+					aiChanges = real;
+					if (real.length === 0) intent = 'order_complete';
+				}
+			}
+			// "Sí, y agrégueme 2 de coco": el "sí" es a lo ofrecido, que el NLU dejaba por fuera
+			const offers = session.pendingChoiceQty;
+			if (
+				pendingAnswer === 'incluir_y_mas' &&
+				offers?.isOneEach &&
+				[
+					...(aiChanges ?? []).map(c => c.product),
+					...(aiProductList ?? []).map(p => p.productHint),
+				].some(isNamed)
+			) {
+				for (const p of session.lastProductList ?? []) {
+					const variant = p.variants[0];
+					if (!offers.variantIds.includes(variant.variantId)) continue;
+					const { quantity, measure } = offers.byVariant?.[variant.variantId] ?? offers;
+					const size = measure && variantAmountIn(variant.name, measure.dimension);
+					const units = size && measure.base % size === 0 ? measure.base / size : quantity;
+					if (intent === 'multi_product_add' && aiProductList?.length) {
+						const listed = aiProductList.find(i => allHintWordsMatch(i.productHint, p.name));
+						if (listed) {
+							if (!isNamed(p.name)) listed.quantity = units;
+							continue;
+						}
+						aiProductList.push({ productHint: p.name, quantity: units, variantHint: variant.name });
+					} else {
+						const accepted: CartChange = {
+							action: 'new',
+							product: p.name,
+							quantity: units,
+							variant: variant.name,
+						};
+						const isOffer = (c: CartChange): boolean =>
+							!!c.product && allHintWordsMatch(c.product, `${p.name} ${variant.name}`);
+						// "Sí, las 2 de mango y 1 de coco": si la nombra, vale la cantidad que dijo
+						if (isNamed(p.name) && aiChanges?.some(isOffer)) continue;
+						intent = 'edit_cart';
+						aiChanges = [...(aiChanges ?? []).filter(c => !isOffer(c)), accepted];
+					}
+				}
+			}
+			// "Sí" a "¿se lo incluyo?", sin nombrar nada ni decir cuántas: es lo que se ofreció
+			if (
+				pendingAnswer === 'incluir' &&
+				session.pendingChoiceQty?.isOneEach &&
+				// "Solo 2" son dos, no las que se ofrecieron
+				normalizedText.split(/\s+/).every(w => leadingQuantity(w) === null) &&
+				![
+					...(aiChanges ?? []).map(c => c.product),
+					...(aiProductList ?? []).map(p => p.productHint),
+				].some(isNamed) &&
+				!aiSelectionIndexes?.length
+			) {
+				intent = 'affirmation';
+				aiSecondaryIntent = undefined;
+			}
+
 			// "Bueno, la 1" tras pedir "dos ceras": el NLU a veces toma el número de la
 			// opción como cantidad y pisaba las dos. Si el mensaje no trae otra
 			// cantidad, manda la que pidió antes de ver las opciones
@@ -1811,6 +2202,76 @@ export class WhatsAppAgentService {
 				aiQuantity = undefined;
 				aiQuantities = undefined;
 			}
+
+			// "Solo 2" a "solo me quedan 4, ¿se lo incluyo?": el NLU agregaba las 4 o le
+			// cambiaba la cantidad a otro producto del pedido
+			const offeredOne =
+				session.pendingChoiceQty?.isOneEach && session.lastProductList?.length === 1
+					? session.lastProductList[0].variants[0]
+					: undefined;
+			const onlyOptionQty =
+				offeredOne &&
+				pendingAnswer &&
+				pendingAnswer !== 'seguir' &&
+				!text.includes('?') &&
+				// "2 de coco" no son dos de lo ofrecido
+				![
+					...(aiChanges ?? []).map(c => c.product ?? ''),
+					...(aiProductList ?? []).map(p => p.productHint),
+				].some(p => isNamed(p) && !allHintWordsMatch(p, session.lastProductList![0].name)) &&
+				normalizedText.trim().split(/\s+/).length <= 4
+					? quantityOfOnlyOption(normalizedText)
+					: null;
+			if (onlyOptionQty !== null) {
+				intent = 'select_product';
+				aiSelectionIndexes = [1];
+				aiQuantity = Math.min(onlyOptionQty, offeredOne!.totalQty);
+				aiQuantities = undefined;
+				aiChanges = undefined;
+				aiProductList = undefined;
+				aiSecondaryIntent = undefined;
+			}
+			// El NLU a veces cambia de renglón: "la 1" traía la primera de otra búsqueda
+			// También si antes de contestar preguntó otra cosa y la lista sigue abierta
+			const isListShown =
+				(!!pendingAnswer || !!session.openOrder) &&
+				(session.lastProductList?.length ?? 0) > 1 &&
+				!!session.pendingChoiceQty?.byVariant &&
+				session.pendingChoiceQty.variantIds.join() ===
+					session.lastProductList!.map(p => p.variants[0]?.variantId).join();
+			const listSize = isListShown ? session.lastProductList!.length : 0;
+			// "3 de la 2"
+			const several = normalizedText
+				.trim()
+				.match(/^(?:deme |quiero )?(\d{1,3}) de (?:la|el) (\d{1,2})$/);
+			const hasSeveral = !!several && Number(several[2]) >= 1 && Number(several[2]) <= listSize;
+			const numbered = hasSeveral
+				? [Number(several[2])]
+				: optionNumbers(normalizedText, listSize);
+			if (numbered.length > 0) {
+				staffMatter = 'ninguno';
+				declinesPending = false;
+				intent = 'select_product';
+				aiSelectionIndexes = numbered;
+				aiQuantity = hasSeveral ? Number(several[1]) : undefined;
+				aiQuantities = undefined;
+				aiChanges = undefined;
+				aiProductList = undefined;
+				aiSecondaryIntent = undefined;
+			}
+			// Un "sí" suelto con varias presentaciones no dice cuál: el NLU elegía la más cara
+			if (
+				listSize > 0 &&
+				numbered.length === 0 &&
+				!session.pendingChoiceQty?.isOneEach &&
+				/^(?:(?:si|claro|dale|bueno|por favor|porfa|gracias)[\s,.!]*)+$/.test(normalizedText.trim())
+			) {
+				intent = 'which_pending';
+				staffMatter = 'ninguno';
+				aiSecondaryIntent = undefined;
+			}
+			// Contestó por el producto: no es un asunto para la tienda
+			if (pendingAnswer === 'incluir' && staffMatter === 'pedido_hecho') staffMatter = 'ninguno';
 
 			// Búsqueda nueva → limpiar el producto seleccionado previo.
 			if (intent === 'search_product') {
@@ -1875,7 +2336,10 @@ export class WhatsAppAgentService {
 					(aiSelectionIndexes?.length ?? 0) > 0) ||
 				intent === 'request_quote' ||
 				intent === 'purchase_intent' ||
-				intent === 'show_cart';
+				intent === 'show_cart' ||
+				// "Laura Gómez, ¿me regala la dirección?": también preguntó algo
+				!!aiFaqTopic ||
+				['general_question', 'human_handoff', 'complaint', 'cancel_order'].includes(intent);
 			if (!hasProductContent) {
 				intent = 'name_collected';
 			} else {
@@ -1885,9 +2349,38 @@ export class WhatsAppAgentService {
 			}
 		}
 
+		// Mandó su cédula o su dirección sin que se las pidieran: no elige un producto
+		if (bringsOnlyData) {
+			intent = 'data_given';
+			aiFaqTopic = undefined;
+			aiSelectionIndexes = undefined;
+			aiSecondaryIntent = undefined;
+		}
+
 		console.log(
-			`[WhatsApp Agent] Intent detected: ${intent} (resumption: ${isResumption})`,
+			`[WhatsApp Agent] Intent detected: ${intent} (resumption: ${isResumption}, staff matter: ${staffMatter})`,
 		);
+
+		// Un pedido ya hecho, una recogida, cuándo despachan o alguien del equipo: eso solo
+		// lo sabe la tienda. Si además está armando el pedido, primero se le anota.
+		const needsStaff = staffMatter !== 'ninguno' && intent !== 'human_handoff';
+		const staffReply = this.staffPendingReply(
+			botPhoneNumberId,
+			staffMatter === 'despacho' ? 'confirmar' : 'vendedor',
+		);
+		if (needsStaff && !ORDER_INTENTS.has(intent)) {
+			const isStranger =
+				session.isFirstEverInteraction && !session.hasIntroducedByName;
+			if (isStranger) session.hasIntroducedByName = true;
+			await saveSession(botPhoneNumberId, phoneNumber, session);
+			await this.leaveToStaff(
+				phoneNumber,
+				botPhoneNumberId,
+				receivedText,
+				isStranger ? introduceGema(staffReply, getTimeGreeting()) : staffReply,
+			);
+			return;
+		}
 
 		this.logService
 			.logMessage({
@@ -1939,7 +2432,9 @@ export class WhatsAppAgentService {
 			aiFaqTopic,
 			aiPaymentMethod,
 			asksPresentation,
-			secondaryIntent: aiSecondaryIntent,
+			// Si pasa a un vendedor, el cobro lo sigue él
+			secondaryIntent: needsStaff ? undefined : aiSecondaryIntent,
+			declinesPending,
 			knownCustomerName:
 				session.knownCustomerName ?? session.collectedCustomerName,
 			// Cliente nuevo sin datos: el cierre de la respuesta debe pedir nombre y ciudad,
@@ -1986,6 +2481,7 @@ export class WhatsAppAgentService {
 		if (
 			pendingChoiceAtStart &&
 			session.pendingChoiceQty === pendingChoiceAtStart &&
+			!session.openOrder &&
 			(MOVES_ON_FROM_CHOICE.has(intent) ||
 				cartSignature(session.cart) !== cartAtStart)
 		) {
@@ -2007,8 +2503,12 @@ export class WhatsAppAgentService {
 		// cerrada, no prometemos atención inmediata.
 		let replyText =
 			intent === 'human_handoff' && handlerReply
-				? handlerReply + this.offHoursHandoffNote(botPhoneNumberId)
+				? handlerReply + this.handoffNote(botPhoneNumberId)
 				: handlerReply;
+
+		if (needsStaff && replyText) {
+			replyText = `${stripClosingQuestion(replyText)}\n\n${staffReply}${this.offHoursHandoffNote(botPhoneNumberId)}`;
+		}
 
 		// A un "muchas gracias" suelto no se le contesta presentándose
 		if (
@@ -2070,12 +2570,13 @@ export class WhatsAppAgentService {
 		// Va DESPUÉS de enviar a propósito: `sendReply` suprime cualquier mensaje
 		// si la conversación ya está en pausa, así que pausar antes silenciaría
 		// la propia despedida y el cliente se quedaría sin respuesta.
-		if (intent === 'human_handoff') {
+		if (intent === 'human_handoff' || needsStaff) {
 			await this.aiStateService.pause(
 				botPhoneNumberId,
 				phoneNumber,
-				'customer_request',
+				needsStaff ? 'staff_pending' : 'customer_request',
 			);
+			await this.clearInFlightFlows(botPhoneNumberId, phoneNumber);
 			console.log(
 				`[WhatsApp Agent] ${phoneNumber} asked for a human on line ${botPhoneNumberId}; pausing AI.`,
 			);
@@ -2088,7 +2589,8 @@ export class WhatsAppAgentService {
 				direction: 'outbound',
 				text: handlerSentOwnMessage ? (session.lastBotMessage ?? '') : replyText,
 				// "Le comunico con un asesor" no lo atiende: sigue esperando a uno.
-				intent: intent === 'human_handoff' ? STAFF_PENDING_INTENT : null,
+				intent:
+					intent === 'human_handoff' || needsStaff ? STAFF_PENDING_INTENT : null,
 				countryPrefix,
 			})
 			.catch(err => {

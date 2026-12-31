@@ -294,6 +294,8 @@ export function resolveVariant(
 	product: ProductListEntry,
 	hint?: string,
 	userText?: string,
+	/** Sin nada que diga cuál es, no se elige por el cliente */
+	strict = false,
 ): ProductListEntry['variants'][0] | undefined {
 	if (product.variants.length === 1) return product.variants[0];
 
@@ -328,6 +330,8 @@ export function resolveVariant(
 		}
 		if (bestVariant && bestScore > 0) return bestVariant;
 	}
+
+	if (strict) return undefined;
 
 	// 3) Fallback: pick variant with highest stock (most popular)
 	return product.variants.reduce((best, v) =>
@@ -405,22 +409,19 @@ export const MEASURE_BASE_LABEL: Record<Measure['dimension'], string> = {
 	volume: 'ml',
 };
 
-/**
- * Unidad para hablarle al cliente de una cantidad: el peso siempre en kg; el
- * volumen en litros desde 1 litro y en ml por debajo
- */
-export function measureLabelUnit(measure: Measure): 'kg' | 'litros' | 'ml' {
-	if (measure.dimension === 'mass') return 'kg';
+/** Unidad para hablarle al cliente de una cantidad: kg y litros desde 1, por debajo g y ml */
+export function measureLabelUnit(measure: Measure): 'kg' | 'g' | 'litros' | 'ml' {
+	if (measure.dimension === 'mass') return measure.base >= 1000 ? 'kg' : 'g';
 	return measure.base >= 1000 ? 'litros' : 'ml';
 }
 
-/** "2 kg", "1.5 litros", "500 ml" */
+/** "2 kg", "1.25 litros", "250 g" */
 export function formatMeasureAmount(
 	measure: Measure,
 	unit: ReturnType<typeof measureLabelUnit> = measureLabelUnit(measure),
 ): string {
-	const value = unit === 'ml' ? measure.base : measure.base / 1000;
-	return `${value % 1 === 0 ? value : value.toFixed(1)} ${unit}`;
+	const value = unit === 'ml' || unit === 'g' ? measure.base : measure.base / 1000;
+	return `${Number(value.toFixed(3))} ${unit}`;
 }
 
 export function parseVariantMeasure(variantName: string): Measure | null {
@@ -489,6 +490,33 @@ export function leadingQuantity(normalizedText: string): number | null {
 	return NUMBER_WORDS[first] ?? null;
 }
 
+/**
+ * La cantidad que el cliente escribió junto a un producto ("5 fragancia mango", "dos de
+ * cera de palma"), o null. El NLU a veces devuelve 1. Un peso ("5 kilos de cera") no cuenta:
+ * entre el número y el producto solo puede ir "de" o "unidades".
+ */
+export function statedQuantity(normalizedText: string, hint: string): number | null {
+	const words = normalizeText(hint)
+		.split(/[^a-z0-9ñ]+/)
+		.filter(w => w && !['de', 'del', 'la', 'el', 'para'].includes(w))
+		.map(w => `${w.length > 4 ? w.replace(/e?s$/, '') : w}\\w*`);
+	if (words.length === 0) return null;
+	const match = normalizedText.match(
+		new RegExp(
+			`(?<![\\w.,]|\\b(?:la|el|opcion|numero) )(\\d{1,3}(?:\\.\\d{3})+|\\d{1,5}|${Object.keys(NUMBER_WORDS).join('|')})\\s+(?:unidad(?:es)?\\s+)?(?:de\\s+)?${words.join('[\\s/-]+(?:(?:de|del|la|el|para)\\s+)*')}`,
+		),
+	);
+	if (!match) return null;
+	// "1.000 mechas" son mil
+	return NUMBER_WORDS[match[1]] ?? parseInt(match[1].replace(/\./g, ''), 10);
+}
+
+/** Corrige la cantidad del NLU con la escrita: "5 fragancias" llegaba como 1, y "5000", como 5. */
+export function correctedQuantity(normalizedText: string, hint: string, quantity: number): number {
+	const stated = statedQuantity(normalizedText, hint);
+	return stated !== null && (quantity === 1 || stated >= 1000) ? stated : quantity;
+}
+
 const NUMBER_TOKEN = `(?:\\d{1,3}|${Object.keys(NUMBER_WORDS).join('|')})`;
 // "la 1", "el 2", "opción 3", "número 1": es la opción elegida, no la cantidad
 const SELECTION_REF = new RegExp(
@@ -496,6 +524,16 @@ const SELECTION_REF = new RegExp(
 	'g',
 );
 const QUANTITY_TOKEN = new RegExp(`\\b${NUMBER_TOKEN}\\b`, 'g');
+
+/**
+ * Cuántas quiere cuando se le ofreció una sola opción: en "solo 2" el número no puede ser
+ * otra opción. "1" y "la 1" sí son la opción. Espera el texto ya normalizado
+ */
+export function quantityOfOnlyOption(normalizedText: string): number | null {
+	if (normalizedText.trim() === '1' || detectRequestedMeasure(normalizedText)) return null;
+	const counts = normalizedText.replace(SELECTION_REF, ' ').match(QUANTITY_TOKEN) ?? [];
+	return counts.length === 1 ? leadingQuantity(counts[0]) : null;
+}
 
 /**
  * true si al elegir una opción el cliente dijo también cuántas quiere ("2 de la
@@ -816,11 +854,11 @@ export function buildOutOfStockResolutionMessage(
 
 		if (blocked.availableStock > 0) {
 			lines.push(
-				`⚠️ *${name}*: solo hay ${blocked.availableStock} unidades disponibles de las ${blocked.item.quantity} que pediste. ¿Las incluyo en el pedido?`,
+				`De ${name} me pidió ${blocked.item.quantity} y solo me ${blocked.availableStock === 1 ? 'queda 1' : `quedan ${blocked.availableStock}`}. ¿Le incluyo lo que hay?`,
 			);
 		} else {
 			lines.push(
-				`⚠️ *${name}*: no hay stock disponible. ¿Lo omito del pedido?`,
+				`De ${name} ya no me queda. ¿Seguimos sin eso?`,
 			);
 		}
 	}

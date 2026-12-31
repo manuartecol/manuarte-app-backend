@@ -53,6 +53,28 @@ export class WhatsAppService {
 		return response.data.id as string;
 	};
 
+	/** Descarga un archivo que envió el cliente. Meta da una URL que vence a los minutos. */
+	downloadMedia = async (
+		mediaId: string,
+		phoneNumberId: string,
+	): Promise<{ buffer: Buffer; mimeType: string }> => {
+		const headers = { Authorization: `Bearer ${tokenFor(phoneNumberId)}` };
+		const { data } = await axios.get<{ url: string; mime_type: string }>(
+			`${GRAPH_API_BASE}/${mediaId}`,
+			{ headers, timeout: 10_000 },
+		);
+		const file = await axios.get<ArrayBuffer>(data.url, {
+			headers,
+			responseType: 'arraybuffer',
+			timeout: 20_000,
+			maxContentLength: 10 * 1024 * 1024,
+		});
+		return {
+			buffer: Buffer.from(file.data),
+			mimeType: data.mime_type.split(';')[0].trim(),
+		};
+	};
+
 	sendDocument = async (
 		to: string,
 		mediaId: string,

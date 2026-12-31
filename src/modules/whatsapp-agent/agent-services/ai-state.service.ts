@@ -20,7 +20,7 @@ const SELF_SEND_TTL_SECONDS = 60 * 60;
  */
 /** `ai_unavailable`: el modelo falló y la conversación pasó al equipo. */
 /** `staff_pending`: el cliente espera algo que Gema no puede responder. */
-/** `receipt_review`: pagó con la tienda cerrada y un vendedor debe revisarlo. */
+/** `receipt_review`: envió un comprobante que un vendedor debe revisar. */
 export type PauseReason =
 	| 'human_reply'
 	| 'customer_request'
@@ -99,6 +99,19 @@ export class AiStateService {
 		if (!messageId) return false;
 		return (await redis.exists(`wa:self-send:${messageId}`)) === 1;
 	};
+
+	/**
+	 * Aparta el número de operación de un comprobante. Devuelve false si ya se usó: la
+	 * misma imagen no paga dos pedidos. Dura más que la fecha que se le acepta.
+	 */
+	claimReceipt = async (phoneNumberId: string, reference: string): Promise<boolean> =>
+		(await redis.set(
+			`wa:receipt:${phoneNumberId}:${reference.replace(/[^a-z0-9]/gi, '').toUpperCase()}`,
+			'1',
+			'EX',
+			7 * 24 * 60 * 60,
+			'NX',
+		)) === 'OK';
 
 	private offHoursNoticeKey = (
 		phoneNumberId: string,

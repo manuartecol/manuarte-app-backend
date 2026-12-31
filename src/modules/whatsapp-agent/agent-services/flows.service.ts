@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { PersonModel } from '../../person/model';
 import { CustomerModel } from '../../customer/model';
-import { OpenAIService } from '../openai.service';
+import { OpenAIService, type FlowReply } from '../openai.service';
 import { PaymentLinkService } from '../payment-link.service';
 import { CustomerService } from '../../customer/service';
 import { CityService } from '../../city/service';
@@ -19,19 +19,30 @@ import {
 	normalizeText,
 	pickVariant,
 	receiptReminder,
+	throwAiUnavailable,
 } from '../utils';
 import { ProductSearchService } from './product-search.service';
 import { stripCallingCode, isFarewellOnly } from '../helpers/intent-detection';
 import { mapCartToQuoteItems } from '../helpers/cart-helpers';
+import { askPendingItems } from '../helpers/pending-items';
+import { buildOutOfStockResolutionMessage } from '../helpers/product-helpers';
 import {
 	CartItem,
 	CollectionFlow,
+	GivenData,
 	PendingPurchaseFlow,
+	PendingQuoteFlow,
 	UserSession,
 } from '../types';
 import { WhatsAppLogService } from '../logging/log.service';
 
 type CityCandidate = { id: number; name: string; regionName: string };
+/** Lo deja para después: el flujo sigue abierto con los datos que ya dio */
+const LATER_REPLY = 'Claro, sin problema. Cuando quiera me escribe y seguimos.';
+
+export type CheckoutKind = 'quote' | 'purchase';
+/** Cómo abre el resumen: datos de antes, recién dados, corregidos, o cambió el pedido */
+type ConfirmationOpening = 'known' | 'new' | 'corrected' | 'updated';
 
 const PAYMENT_QR_CO_IMAGE = fs.readFileSync(
 	path.resolve(__dirname, '../../../../src/assets/QR-Bancolombia-Manuarte.jpg'),
@@ -221,132 +232,264 @@ export class FlowsService {
 	};
 
 	/**
-	 * Maneja los pasos comunes de recopilación de datos del cliente
-	 * (awaiting_customer_data → awaiting_address → awaiting_city_selection → awaiting_confirmation).
-	 * Compartido entre handleQuoteFlowStep y handlePurchaseFlowStep.
+	 * Abre la cotización o la compra con todo lo que ya se sabe del cliente: lo que hay
+	 * registrado y lo que escribió antes en el chat. Solo se le pide lo que falte.
 	 */
-	handleCommonCollectionSteps = async (
-		flow: CollectionFlow,
-		text: string,
-		normalizedText: string,
-		cart: CartItem[],
-		currency: string,
-		confirmationIntent: string,
-		confirmationContextKey: 'quoteFlowData' | 'purchaseFlowData',
+	startCheckout = async (
+		session: UserSession,
+		phoneNumber: string,
+		kind: CheckoutKind,
 		isoCode: string,
-	): Promise<string | null> => {
-		const getConfirmCtx = () =>
-			confirmationContextKey === 'quoteFlowData'
-				? { quoteFlowData: flow.collectedData }
-				: { purchaseFlowData: flow.collectedData };
+		currency: string,
+		items: CartItem[],
+	): Promise<string> => {
+		const localPhone = stripCallingCode(phoneNumber);
+		const customer = await this.customerService.findByPhone(localPhone, isoCode);
+		const collectedData: CollectionFlow['collectedData'] = customer
+			? {
+					fullName: customer.fullName,
+					dni: customer.dni,
+					phoneNumber: localPhone,
+					location: customer.location,
+					cityId: customer.cityId,
+					cityName: customer.cityName
+						? `${customer.cityName}${customer.regionName ? `, ${customer.regionName}` : ''}`
+						: undefined,
+					customerId: customer.id,
+					personId: customer.personId,
+				}
+			: { phoneNumber: localPhone };
+		const given = session.givenData ?? {};
+		const quoteFlow: PendingQuoteFlow = { step: 'awaiting_customer_data', collectedData };
+		const purchaseFlow: PendingPurchaseFlow = {
+			step: 'awaiting_customer_data',
+			collectedData,
+			purchaseFromQuote: false,
+			items: items.map(i => ({ ...i })),
+			currency,
+			preferredPaymentMethod: given.paymentMethod,
+		};
+		const flow: CollectionFlow = kind === 'quote' ? quoteFlow : purchaseFlow;
+		session.pendingQuoteFlow = kind === 'quote' ? quoteFlow : null;
+		session.pendingPurchaseFlow = kind === 'purchase' ? purchaseFlow : null;
 
-		if (flow.step === 'awaiting_customer_data') {
-			const extracted = await this.openai.extractCustomerData(
-				text,
-				'customer_data',
-			);
-			const fullName = extracted.fullName ?? flow.collectedData?.fullName;
-			const dni = extracted.dni ?? flow.collectedData?.dni;
+		// "Soy Laura" no alcanza para una factura: el nombre del chat vale si es completo
+		const chatName = session.collectedCustomerName;
+		const { problem } = await this.applyData(
+			session,
+			flow,
+			{
+				...given,
+				fullName:
+					given.fullName ??
+					(!customer && chatName?.trim().includes(' ') ? chatName : undefined),
+				city: given.city ?? (customer?.cityId ? undefined : session.collectedCity),
+			},
+			isoCode,
+		);
+		return (
+			problem ??
+			this.nextStep(
+				flow,
+				kind,
+				items,
+				currency,
+				customer && !given.fullName && !given.dni && !given.location ? 'known' : 'new',
+				session.lastBotMessage,
+			)
+		);
+	};
 
-			if (!fullName || !dni) {
-				flow.collectedData = { ...flow.collectedData, fullName, dni };
-				const missing =
-					!fullName && !dni
-						? 'su nombre completo y su número de cédula'
-						: !fullName
-							? 'su nombre completo'
-							: 'su número de cédula';
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'awaiting_customer_data',
-					})
-					.catch(() => `¿Me regala ${missing}, por favor?`);
-			}
+	/** Guarda los datos en el flujo y en la sesión. `problem`: lo que hay que aclarar de la ciudad. */
+	private applyData = async (
+		session: UserSession,
+		flow: CollectionFlow,
+		data: GivenData,
+		isoCode: string,
+	): Promise<{ changed: boolean; problem?: string }> => {
+		const { city, dni, phoneNumber, location } = data;
+		// "Soy Marta" no reemplaza el "Marta Ruiz" registrado: al facturar se guarda en su ficha
+		const fullName =
+			data.fullName?.trim().includes(' ') || !flow.collectedData?.fullName
+				? data.fullName
+				: undefined;
+		const fresh = Object.fromEntries(
+			Object.entries({ fullName, dni, phoneNumber, location }).filter(([, v]) => !!v),
+		);
+		flow.collectedData = { ...flow.collectedData, ...fresh };
+		session.givenData = { ...session.givenData, ...fresh, ...(city ? { city } : {}) };
+		const changed = Object.keys(fresh).length > 0;
+		if (!city) return { changed };
 
-			flow.collectedData = { ...flow.collectedData, fullName, dni };
-			flow.step = 'awaiting_address';
-
-			return await this.openai
-				.generateReply({ userMessage: text, intent: 'awaiting_address' })
-				.catch(
-					() =>
-						'Perfecto. ¿Me regala por favor la dirección y la ciudad de entrega?',
-				);
+		const resolved = await this.resolveCity(city, isoCode, true);
+		if (resolved.city) {
+			const { id, name, regionName } = resolved.city;
+			flow.collectedData.cityId = id;
+			flow.collectedData.cityName = `${name}, ${regionName}`;
+			flow.cityCandidates = undefined;
+			return { changed: true };
 		}
-
-		if (flow.step === 'awaiting_address') {
-			const extracted = await this.openai.extractCustomerData(text, 'address');
-			const location = extracted.location ?? flow.collectedData?.location;
-			const cityText = extracted.city;
-
-			if (!location) {
-				return await this.openai
-					.generateReply({ userMessage: text, intent: 'awaiting_address' })
-					.catch(
-						() =>
-							'¿Me regala la dirección de entrega, por favor?',
-					);
-			}
-
-			flow.collectedData = { ...flow.collectedData, location };
-
-			if (!cityText) return '¿Y en qué ciudad le hacemos la entrega, por favor?';
-
-			const resolved = await this.resolveCity(cityText, isoCode, true);
-
-			if (!resolved.city && resolved.candidates.length === 0) {
-				return `No me aparece la ciudad "${cityText}". ¿Me la escribe de nuevo, por favor?`;
-			}
-
-			if (resolved.city) {
-				const city = resolved.city;
-				flow.collectedData.cityId = city.id;
-				flow.collectedData.cityName = `${city.name}, ${city.regionName}`;
-				flow.step = 'awaiting_confirmation';
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: confirmationIntent,
-						cart,
-						currency,
-						...getConfirmCtx(),
-					})
-					.catch(() => '¿Confirmo con estos datos?');
-			}
-
+		if (resolved.candidates.length > 0) {
 			flow.cityCandidates = resolved.candidates;
 			flow.step = 'awaiting_city_selection';
-			return this.cityQuestion(resolved.candidates);
+			return { changed: true, problem: this.cityQuestion(resolved.candidates) };
 		}
+		flow.step = 'awaiting_address';
+		return {
+			changed,
+			problem: `No me aparece la ciudad "${city}". ¿Me la escribe de nuevo, por favor?`,
+		};
+	};
 
-		if (flow.step === 'awaiting_city_selection') {
-			const candidates = flow.cityCandidates ?? [];
-			const selected = this.pickCityCandidate(candidates, normalizedText);
+	/** Pasa al dato que falta, o al resumen para confirmar si ya están todos. */
+	private nextStep = (
+		flow: CollectionFlow,
+		kind: CheckoutKind,
+		items: CartItem[],
+		currency: string,
+		opening: ConfirmationOpening,
+		recent = '',
+	): string => {
+		const { fullName, dni, location, cityId } = flow.collectedData ?? {};
+		if (!fullName || !dni) flow.step = 'awaiting_customer_data';
+		else if (!location || !cityId) flow.step = 'awaiting_address';
+		else flow.step = 'awaiting_confirmation';
+		return flow.step === 'awaiting_confirmation'
+			? this.confirmationText(flow, kind, items, currency, opening)
+			: this.pendingQuestion(flow, kind, recent);
+	};
 
+	/** El dato que falta o la confirmación pendiente, en una pregunta. */
+	pendingQuestion = (
+		flow: CollectionFlow,
+		kind: CheckoutKind,
+		recent = '',
+	): string => {
+		const { fullName, dni, location, cityId } = flow.collectedData ?? {};
+		const what = kind === 'quote' ? 'la cotización' : 'el pedido';
+		const fresh = (options: string[]): string => {
+			const unused = options.filter(o => !recent.includes(o));
+			return pickVariant(unused.length > 0 ? unused : options);
+		};
+		if (flow.step === 'awaiting_city_selection' && flow.cityCandidates?.length) {
+			return this.cityQuestion(flow.cityCandidates);
+		}
+		if (flow.step === 'awaiting_confirmation') {
+			return kind === 'quote'
+				? '¿Le armo la cotización con esos datos?'
+				: '¿Le paso los datos para el pago?';
+		}
+		if (!fullName || !dni) {
+			const missing =
+				!fullName && !dni
+					? 'su nombre completo y su cédula'
+					: !fullName
+						? 'su nombre completo'
+						: 'su número de cédula';
+			return fresh([
+				`Para ${what} me regala por favor ${missing}.`,
+				`¿Me regala ${missing} para ${what}, por favor?`,
+			]);
+		}
+		if (location) return '¿Y en qué ciudad le hacemos la entrega, por favor?';
+		const missing = cityId ? 'la dirección' : 'la dirección y la ciudad';
+		return fresh([
+			`¿Me regala por favor ${missing} de entrega?`,
+			`Para ${what} me falta ${missing} de entrega, ¿${cityId ? 'me la' : 'me las'} regala por favor?`,
+		]);
+	};
+
+	/** El resumen que el cliente confirma. Lo escribe el código: son datos y precios. */
+	confirmationText = (
+		flow: CollectionFlow,
+		kind: CheckoutKind,
+		items: CartItem[],
+		currency: string,
+		opening: ConfirmationOpening,
+	): string => {
+		const { fullName, dni, location, cityName } = flow.collectedData ?? {};
+		const intro = {
+			known: 'Ya tengo sus datos de la vez pasada:',
+			new: 'Le quedaría así:',
+			corrected: 'Listo, ya quedó corregido:',
+			updated: 'Entonces le quedaría así:',
+		}[opening];
+		const lines = items.map(i => {
+			const name = i.variantName ? `${i.productName} ${i.variantName}` : i.productName;
+			return `- ${i.quantity}x ${name}${i.unitPrice ? ` = ${formatPrice(String(Number(i.unitPrice) * i.quantity), i.currency)}` : ''}`;
+		});
+		const total = items.reduce(
+			(sum, i) => sum + (i.unitPrice ? Number(i.unitPrice) * i.quantity : 0),
+			0,
+		);
+		return [
+			intro,
+			`Nombre: ${fullName}\nCédula: ${dni}\nDirección: ${location}\nCiudad: ${cityName}`,
+			`Pedido:\n${lines.join('\n')}`,
+			`Total: ${formatPrice(String(total), currency)}`,
+			kind === 'quote'
+				? '¿Está todo bien para armarle la cotización?'
+				: '¿Está todo bien para pasarle los datos del pago?',
+		].join('\n\n');
+	};
+
+	/**
+	 * La respuesta del cliente mientras da sus datos o confirma. Devuelve null cuando
+	 * pide o pregunta otra cosa: la atiende el camino de siempre y el flujo sigue abierto.
+	 * 'confirmed' es que aceptó el resumen.
+	 */
+	private handleCollectionReply = async (
+		session: UserSession,
+		flow: CollectionFlow,
+		kind: CheckoutKind,
+		text: string,
+		normalizedText: string,
+		reply: FlowReply,
+		items: CartItem[],
+		currency: string,
+		isoCode: string,
+	): Promise<string | null> => {
+		const recent = session.lastBotMessage ?? '';
+		const next = (opening: ConfirmationOpening): string => {
+			const text = this.nextStep(flow, kind, items, currency, opening, recent);
+			const open = session.openOrder;
+			if (!open || flow.step !== 'awaiting_confirmation') return text;
+			// Ya están los datos, pero le faltan productos por definir: primero eso
+			session.pendingQuoteFlow = null;
+			session.pendingPurchaseFlow = null;
+			session.checkoutAfterAnswer = kind === 'quote' ? 'request_quote' : 'purchase_intent';
+			session.awaitsOrderAnswer = true;
+			return `Gracias, ya tengo sus datos.\n\n${askPendingItems(session, open.items, currency, false, '', true)}`;
+		};
+
+		if (flow.step === 'awaiting_city_selection' && !reply.otraCosa) {
+			const selected = this.pickCityCandidate(flow.cityCandidates ?? [], normalizedText);
 			if (selected) {
 				flow.collectedData = {
 					...flow.collectedData,
 					cityId: selected.id,
 					cityName: `${selected.name}, ${selected.regionName}`,
 				};
+				session.givenData = { ...session.givenData, city: `${selected.name} ${selected.regionName}` };
 				flow.cityCandidates = undefined;
-				flow.step = 'awaiting_confirmation';
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: confirmationIntent,
-						cart,
-						currency,
-						...getConfirmCtx(),
-					})
-					.catch(() => '¿Confirmo con estos datos?');
+				return next('new');
 			}
-
-			return `Disculpe, no me quedó claro. ${this.cityQuestion(candidates)}`;
 		}
 
-		return null;
+		const wasConfirming = flow.step === 'awaiting_confirmation';
+		if (reply.daDatos) {
+			const data = await this.openai
+				.extractOrderData(text, recent)
+				.catch(throwAiUnavailable);
+			const { changed, problem } = await this.applyData(session, flow, data, isoCode);
+			if (reply.otraCosa) return null;
+			if (problem) return problem;
+			if (changed) return next(wasConfirming ? 'corrected' : 'new');
+			return wasConfirming ? '¿Qué dato le corrijo?' : next('new');
+		}
+		if (reply.otraCosa) return null;
+		if (wasConfirming) return reply.rechaza ? '¿Qué le corrijo?' : null;
+		return reply.acepta ? next('new') : null;
 	};
 
 	/**
@@ -498,11 +641,21 @@ export class FlowsService {
 		} | null,
 	): Promise<string | null> => {
 		const flow = session.pendingQuoteFlow!;
+		const answersOrder = !!session.awaitsOrderAnswer;
+		session.awaitsOrderAnswer = false;
 		const currency =
 			session.lastCountryInfo?.currency ?? countryInfo?.currency ?? 'USD';
 
-		// Permitir cancelar el flujo
-		if (/\b(cancelar|cancelalo|dejalo|olvidalo)\b/i.test(normalizedText)) {
+		const reply = await this.openai.readFlowReply(text, session.lastBotMessage ?? '');
+		if (reply.medioDePago) {
+			session.givenData = { ...session.givenData, paymentMethod: reply.medioDePago };
+		}
+		// "Sí" a "¿se lo incluyo?" habla del producto, no de los datos
+		if (answersOrder && !reply.daDatos) return null;
+		if (reply.aplaza && !reply.cancela && !reply.otraCosa && !reply.daDatos) {
+			return LATER_REPLY;
+		}
+		if (reply.cancela && !reply.otraCosa) {
 			session.pendingQuoteFlow = null;
 			return pickVariant([
 				'Listo, dejamos la cotización ahí. Si más adelante la necesita, me escribe.',
@@ -511,363 +664,206 @@ export class FlowsService {
 		}
 
 		// Si el cliente agradece en medio del flujo, reconocer y retomar el paso actual
-		if (isFarewellOnly(normalizedText)) {
-			const stepPrompts: Record<string, string> = {
-				awaiting_cart_confirmation:
-					'Con gusto. ¿Le armo la cotización con esos productos?',
-				awaiting_customer_data:
-					'Con gusto. Para la cotización me regala por favor su nombre completo y su cédula.',
-				awaiting_address:
-					'Con gusto. ¿Por favor me regala la dirección y la ciudad de entrega?',
-				awaiting_city_selection:
-					'Con gusto. ¿Me dice por favor en qué ciudad le hacemos la entrega?',
-				awaiting_confirmation:
-					'Con gusto. ¿Me confirma por favor si los datos están bien para armarle la cotización?',
-			};
-			return stepPrompts[flow.step] ?? 'Con gusto. Sigamos con su cotización.';
+		if (isFarewellOnly(normalizedText) && !reply.acepta) {
+			return `Con gusto. ${this.pendingQuestion(flow, 'quote')}`;
 		}
 
-		// Manejar el paso de confirmación del carrito antes de iniciar el flujo de datos
-		if (flow.step === 'awaiting_cart_confirmation') {
-			const isConfirm =
-				/^(si|sí|vale|ok|dale|claro|listo|perfecto|bueno|confirmo|de acuerdo|va|venga|correcto|todo bien|esta bien|procede|procedemos|sigamos|continua|generar|genera|cotizar|cotizacion|cotización|cotizame|cotizalo|cotizalos|quiero\s+cotizar|quiero\s+la\s+cotizacion|quiero\s+la\s+cotización|genera\s+la\s+cotizacion|genera\s+la\s+cotización)\b/i.test(
-					normalizedText.trim(),
-				);
-			if (!isConfirm) {
-				// No es confirmación → dejar que el flujo normal maneje edit_cart, search_product, etc.
-				return null;
-			}
-			// Confirmado → buscar cliente existente y transicionar
-			const isoCode =
-				session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO';
-			const localPhone = stripCallingCode(phoneNumber);
-			const existingCustomer = await this.customerService.findByPhone(
-				localPhone,
-				isoCode,
+		const confirms =
+			flow.step === 'awaiting_confirmation' &&
+			reply.acepta &&
+			!reply.otraCosa &&
+			!reply.daDatos;
+		if (!confirms) {
+			return this.handleCollectionReply(
+				session,
+				flow,
+				'quote',
+				text,
+				normalizedText,
+				reply,
+				session.cart ?? [],
+				currency,
+				session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO',
 			);
-			if (existingCustomer) {
-				flow.step = 'awaiting_confirmation';
-				flow.collectedData = {
-					fullName: existingCustomer.fullName,
-					dni: existingCustomer.dni,
-					phoneNumber: localPhone,
-					location: existingCustomer.location,
-					cityId: existingCustomer.cityId,
-					cityName: existingCustomer.cityName
-						? `${existingCustomer.cityName}${existingCustomer.regionName ? `, ${existingCustomer.regionName}` : ''}`
-						: undefined,
-					customerId: existingCustomer.id,
-					personId: existingCustomer.personId,
-				};
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'existing_customer_confirmation',
-						cart: session.cart,
-						currency,
-						quoteFlowData: flow.collectedData,
-					})
-					.catch(
-						() =>
-							'Ya tengo sus datos de la vez pasada. ¿Le armo la cotización con esos?',
-					);
-			} else {
-				flow.step = 'awaiting_customer_data';
-				flow.collectedData = { phoneNumber: localPhone };
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'request_quote',
-					})
-					.catch(
-						() =>
-							'Claro. Para armarle la cotización me regala su nombre completo y su cédula, por favor.',
-					);
-			}
 		}
 
-		const commonReply = await this.handleCommonCollectionSteps(
-			flow,
-			text,
-			normalizedText,
-			session.cart ?? [],
-			currency,
-			'awaiting_confirmation',
-			'quoteFlowData',
-			session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO',
-		);
-		if (commonReply !== null) return commonReply;
+		// Generar la cotización
+		try {
+			const data = flow.collectedData!;
+			const shopId =
+				session.lastCountryInfo?.shopId ?? countryInfo?.shopId ?? '';
+			const items = mapCartToQuoteItems(session.cart ?? []);
 
-		if (flow.step === 'awaiting_confirmation') {
-			// Detectar confirmación: comienza con palabra afirmativa Y no contiene intención de corrección
-			const startsAffirmative =
-				/^(si|sí|vale|ok|dale|claro|listo|perfecto|bueno|confirmo|de acuerdo|va|venga|correcto|todo bien|esta bien|nada)\b/i.test(
-					normalizedText.trim(),
-				);
-			const hasCorrection =
-				/\b(cambiar|cambio|cambia|corregir|corrige|modificar|modifica|pero|mal|error|falta|no es|en vez de|en lugar de|la cedula|el nombre|la direccion|el telefono|el numero)\b/i.test(
-					normalizedText,
-				);
-			// Also detect when message contains a raw number that looks like a DNI correction
-			const looksLikeDniCorrection =
-				!startsAffirmative && /\b\d{6,12}\b/.test(normalizedText);
-			const isConfirm =
-				startsAffirmative && !hasCorrection && !looksLikeDniCorrection;
-
-			if (!isConfirm) {
-				// Use AI to detect what the customer wants to correct
-				const correctionResult = await this.openai.extractQuoteCorrection(
-					text,
-					flow.collectedData ?? {},
-				);
-
-				let dataChanged = false;
-
-				// Apply corrections detected by AI
-				if (correctionResult.fullName) {
-					flow.collectedData = {
-						...flow.collectedData,
-						fullName: correctionResult.fullName,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.dni) {
-					flow.collectedData = {
-						...flow.collectedData,
-						dni: correctionResult.dni,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.phoneNumber) {
-					flow.collectedData = {
-						...flow.collectedData,
-						phoneNumber: correctionResult.phoneNumber,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.location) {
-					flow.collectedData = {
-						...flow.collectedData,
-						location: correctionResult.location,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.city) {
-					const resolved = await this.resolveCity(
-						correctionResult.city,
-						session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO',
-					);
-					if (resolved.city) {
-						const city = resolved.city;
-						flow.collectedData = {
-							...flow.collectedData,
-							cityId: city.id,
-							cityName: `${city.name}, ${city.regionName}`,
-						};
-						dataChanged = true;
-					} else if (resolved.candidates.length > 0) {
-						flow.cityCandidates = resolved.candidates;
-						flow.step = 'awaiting_city_selection';
-						return this.cityQuestion(resolved.candidates);
-					}
-				}
-
-				if (dataChanged) {
-					return await this.openai
-						.generateReply({
-							userMessage: text,
-							intent: 'awaiting_confirmation',
-							cart: session.cart,
-							currency,
-							quoteFlowData: flow.collectedData,
-							lastBotMessage: session.lastBotMessage ?? undefined,
-						})
-						.catch(
-							() => 'Listo, quedó corregido. ¿Le armo la cotización con estos datos?',
-						);
-				}
-
-				// Any other message (cart edits, product adds/removes) → let the normal pipeline handle it
-				return null;
+			if (items.length === 0) {
+				session.pendingQuoteFlow = null;
+				return 'Todavía no tengo productos anotados para armarle la cotización. ¿Qué le anoto?';
 			}
 
-			// Generar la cotización
-			try {
-				const data = flow.collectedData!;
-				const shopId =
-					session.lastCountryInfo?.shopId ?? countryInfo?.shopId ?? '';
-				const items = mapCartToQuoteItems(session.cart ?? []);
-
-				if (items.length === 0) {
-					session.pendingQuoteFlow = null;
-					return 'Todavía no tengo productos anotados para armarle la cotización. ¿Qué le anoto?';
-				}
-
-				// Si no tenemos customerId, buscar persona existente por DNI
-				// para evitar SequelizeUniqueConstraintError en person.dni
-				if (!data.customerId && data.dni) {
-					const existingPerson = await PersonModel.findOne({
-						where: { dni: data.dni },
+			// Si no tenemos customerId, buscar persona existente por DNI
+			// para evitar SequelizeUniqueConstraintError en person.dni
+			if (!data.customerId && data.dni) {
+				const existingPerson = await PersonModel.findOne({
+					where: { dni: data.dni },
+					attributes: ['id'],
+				});
+				if (existingPerson) {
+					data.personId = existingPerson.id;
+					const existingCustomer = await CustomerModel.findOne({
+						where: { personId: existingPerson.id },
 						attributes: ['id'],
 					});
-					if (existingPerson) {
-						data.personId = existingPerson.id;
-						const existingCustomer = await CustomerModel.findOne({
-							where: { personId: existingPerson.id },
-							attributes: ['id'],
-						});
-						if (existingCustomer) {
-							data.customerId = existingCustomer.id;
-						}
+					if (existingCustomer) {
+						data.customerId = existingCustomer.id;
 					}
 				}
-
-				// Quitar código de país del teléfono (ej: 573127600792 → 3127600792)
-				const rawPhone = data.phoneNumber ?? phoneNumber;
-				const localPhone = rawPhone.replace(/^(57|593)/, '');
-
-				const result = await this.quoteService.create({
-					quoteData: {
-						shopId,
-						items,
-						status: QuoteStatus.PENDING,
-						discountType: 'FIXED',
-						discount: 0,
-						shipping: 0,
-						requestedBy: ENV.AGENT_SYSTEM_USER_ID,
-						currency: currency as 'COP' | 'USD',
-					},
-					customerData: {
-						fullName: data.fullName ?? '',
-						dni: data.dni ?? '',
-						email: '',
-						phoneNumber: localPhone,
-						location: data.location ?? '',
-						cityId: String(data.cityId ?? ''),
-						customerId: data.customerId,
-						personId: data.personId,
-					},
-				});
-
-				// Limpiar flujo y carrito
-				session.pendingQuoteFlow = null;
-				session.cart = [];
-				session.selectedProduct = undefined;
-
-				// Guardar referencia de la cotización para el flujo de compra
-				session.lastQuoteId = result.newQuote.id;
-				session.lastQuoteSerial = result.newQuote.serialNumber;
-
-				// Resolver customerId y personId finales.
-				// Para clientes nuevos, quoteService.create() crea la persona internamente
-				// y solo devuelve customerId; necesitamos buscar personId para que
-				// billing/service pueda llamar a customerService.update correctamente.
-				const finalCustomerId =
-					data.customerId ?? result.newQuote.customerId ?? undefined;
-				let finalPersonId = data.personId;
-				if (!finalPersonId && finalCustomerId) {
-					const customerRecord = await CustomerModel.findByPk(finalCustomerId, {
-						attributes: ['personId'],
-					});
-					if (customerRecord)
-						finalPersonId = customerRecord.get('personId') as string;
-				}
-
-				// Iniciar flujo de compra en paso de confirmación de cotización.
-				// Se lleva collectedData (con customerId + personId resueltos) para que
-				// billing/service pueda llamar a customerService.update correctamente.
-				session.pendingPurchaseFlow = {
-					step: 'awaiting_quote_confirmation',
-					purchaseFromQuote: true,
-					quoteId: result.newQuote.id,
-					quoteSerial: result.newQuote.serialNumber,
-					currency,
-					collectedData: {
-						fullName: data.fullName,
-						dni: data.dni,
-						phoneNumber: data.phoneNumber ?? phoneNumber,
-						location: data.location,
-						cityId: data.cityId,
-						cityName: data.cityName,
-						customerId: finalCustomerId,
-						personId: finalPersonId,
-					},
-				};
-
-				const serial = result.newQuote.serialNumber;
-
-				// Enviar PDF por WhatsApp antes de devolver el mensaje de confirmación
-				let pdfSent = false;
-				try {
-					const buffer = await this.docsService.generateQuote(serial);
-					const filename = `CTZ-${serial}.pdf`;
-					const quoteResult = await this.quoteService.getOne(serial);
-
-					if (quoteResult.status === 200) {
-						const quote = quoteResult.quote;
-						const mediaId = await this.whatsAppService.uploadMedia(
-							buffer,
-							filename,
-							botPhoneNumberId,
-						);
-						const { total } = calculateTotals(quote);
-						const recipientPhone = `${quote.callingCode}${quote.phoneNumber}`;
-						const formattedTotal = formatCurrency(total);
-						const caption = `📄 Cotización #${serial} por un total de ${formattedTotal}.\n\n`;
-
-						const sentId = await this.whatsAppService.sendDocument(
-							recipientPhone,
-							mediaId,
-							botPhoneNumberId,
-							filename,
-							caption,
-						);
-						await this.aiStateService.registerSelfSend(sentId);
-						pdfSent = true;
-						// Sin esta fila el panel no muestra el PDF que envió Gema, solo los
-						// que se envían desde el panel (human_document).
-						this.logService
-							.logMessage({
-								phoneNumber,
-								botPhoneNumberId,
-								direction: 'outbound',
-								text: `[Documento] ${filename}`,
-								intent: 'ai_document',
-								countryPrefix: null,
-								source: 'ai',
-								messageId: sentId ?? null,
-							})
-							.catch(err =>
-								console.error(
-									'[WhatsApp Agent] Error saving quote PDF log:',
-									err,
-								),
-							);
-					}
-				} catch (err) {
-					console.error(
-						`[WhatsApp Agent] Error sending quote PDF for ${serial}:`,
-						err,
-					);
-				}
-
-				// Sin el documento, el mensaje de siempre daba por hecho que el cliente
-				// lo tenía. La cotización sí quedó creada, así que el flujo sigue igual;
-				// solo se le dice la verdad y cómo pedirlo. No se promete que alguien
-				// se lo envíe por iniciativa propia, porque la tienda no recibe aviso
-				if (!pdfSent) {
-					return `Su cotización #${serial} quedó registrada, pero no pude adjuntarle el documento en este momento. Si lo necesita, pídame hablar con un asesor y se lo enviarán. ¿Desea proceder con el pago?`;
-				}
-
-				return pickVariant([
-					'Ahí le dejé la cotización. ¿Le paso de una vez los datos para el pago?',
-					'Listo, ahí tiene su cotización. Si quiere, le paso los datos para pagar.',
-				]);
-			} catch (error) {
-				console.error('[WhatsApp Agent] Error creating quote:', error);
-				session.pendingQuoteFlow = null;
-				return 'Disculpe, se me presentó un problema armando la cotización. ¿Me la vuelve a pedir en un momento?';
 			}
+
+			// Quitar código de país del teléfono (ej: 573127600792 → 3127600792)
+			const rawPhone = data.phoneNumber ?? phoneNumber;
+			const localPhone = rawPhone.replace(/^(57|593)/, '');
+
+			const result = await this.quoteService.create({
+				quoteData: {
+					shopId,
+					items,
+					status: QuoteStatus.PENDING,
+					discountType: 'FIXED',
+					discount: 0,
+					shipping: 0,
+					requestedBy: ENV.AGENT_SYSTEM_USER_ID,
+					currency: currency as 'COP' | 'USD',
+				},
+				customerData: {
+					fullName: data.fullName ?? '',
+					dni: data.dni ?? '',
+					email: '',
+					phoneNumber: localPhone,
+					location: data.location ?? '',
+					cityId: String(data.cityId ?? ''),
+					customerId: data.customerId,
+					personId: data.personId,
+				},
+			});
+
+			// Limpiar flujo y carrito
+			session.pendingQuoteFlow = null;
+			session.quotedCart = session.cart;
+			session.cart = [];
+			session.selectedProduct = undefined;
+
+			// Guardar referencia de la cotización para el flujo de compra
+			session.lastQuoteId = result.newQuote.id;
+			session.lastQuoteSerial = result.newQuote.serialNumber;
+
+			// Resolver customerId y personId finales.
+			// Para clientes nuevos, quoteService.create() crea la persona internamente
+			// y solo devuelve customerId; necesitamos buscar personId para que
+			// billing/service pueda llamar a customerService.update correctamente.
+			const finalCustomerId =
+				data.customerId ?? result.newQuote.customerId ?? undefined;
+			let finalPersonId = data.personId;
+			if (!finalPersonId && finalCustomerId) {
+				const customerRecord = await CustomerModel.findByPk(finalCustomerId, {
+					attributes: ['personId'],
+				});
+				if (customerRecord)
+					finalPersonId = customerRecord.get('personId') as string;
+			}
+
+			// Iniciar flujo de compra en paso de confirmación de cotización.
+			// Se lleva collectedData (con customerId + personId resueltos) para que
+			// billing/service pueda llamar a customerService.update correctamente.
+			session.pendingPurchaseFlow = {
+				step: 'awaiting_quote_confirmation',
+				purchaseFromQuote: true,
+				quoteId: result.newQuote.id,
+				quoteSerial: result.newQuote.serialNumber,
+				currency,
+				collectedData: {
+					fullName: data.fullName,
+					dni: data.dni,
+					phoneNumber: data.phoneNumber ?? phoneNumber,
+					location: data.location,
+					cityId: data.cityId,
+					cityName: data.cityName,
+					customerId: finalCustomerId,
+					personId: finalPersonId,
+				},
+			};
+
+			const serial = result.newQuote.serialNumber;
+
+			// Enviar PDF por WhatsApp antes de devolver el mensaje de confirmación
+			let pdfSent = false;
+			try {
+				const buffer = await this.docsService.generateQuote(serial);
+				const filename = `CTZ-${serial}.pdf`;
+				const quoteResult = await this.quoteService.getOne(serial);
+
+				if (quoteResult.status === 200) {
+					const quote = quoteResult.quote;
+					const mediaId = await this.whatsAppService.uploadMedia(
+						buffer,
+						filename,
+						botPhoneNumberId,
+					);
+					const { total } = calculateTotals(quote);
+					const recipientPhone = `${quote.callingCode}${quote.phoneNumber}`;
+					const formattedTotal = formatCurrency(total);
+					const caption = `📄 Cotización #${serial} por un total de ${formattedTotal}.\n\n`;
+
+					const sentId = await this.whatsAppService.sendDocument(
+						recipientPhone,
+						mediaId,
+						botPhoneNumberId,
+						filename,
+						caption,
+					);
+					await this.aiStateService.registerSelfSend(sentId);
+					pdfSent = true;
+					// Sin esta fila el panel no muestra el PDF que envió Gema, solo los
+					// que se envían desde el panel (human_document).
+					this.logService
+						.logMessage({
+							phoneNumber,
+							botPhoneNumberId,
+							direction: 'outbound',
+							text: `[Documento] ${filename}`,
+							intent: 'ai_document',
+							countryPrefix: null,
+							source: 'ai',
+							messageId: sentId ?? null,
+						})
+						.catch(err =>
+							console.error(
+								'[WhatsApp Agent] Error saving quote PDF log:',
+								err,
+							),
+						);
+				}
+			} catch (err) {
+				console.error(
+					`[WhatsApp Agent] Error sending quote PDF for ${serial}:`,
+					err,
+				);
+			}
+
+			// Sin el documento, el mensaje de siempre daba por hecho que el cliente
+			// lo tenía. La cotización sí quedó creada, así que el flujo sigue igual;
+			// solo se le dice la verdad y cómo pedirlo. No se promete que alguien
+			// se lo envíe por iniciativa propia, porque la tienda no recibe aviso
+			if (!pdfSent) {
+				return `Su cotización #${serial} quedó registrada, pero no pude adjuntarle el documento en este momento. Si lo necesita, pídame hablar con un asesor y se lo enviarán. ¿Desea proceder con el pago?`;
+			}
+
+			return pickVariant([
+				'Ahí le dejé la cotización. ¿Le paso de una vez los datos para el pago?',
+				'Listo, ahí tiene su cotización. Si quiere, le paso los datos para pagar.',
+			]);
+		} catch (error) {
+			console.error('[WhatsApp Agent] Error creating quote:', error);
+			session.pendingQuoteFlow = null;
+			return 'Disculpe, se me presentó un problema armando la cotización. ¿Me la vuelve a pedir en un momento?';
 		}
 
 		return null;
@@ -896,485 +892,160 @@ export class FlowsService {
 		const currency =
 			session.lastCountryInfo?.currency ?? countryInfo?.currency ?? 'USD';
 
-		// Permitir cancelar el flujo. Con una oferta abierta ("solo me quedan 4, ¿se las
-		// incluyo?") un "no quiero" la rechaza a ella, no al pago: lo decide el NLU.
-		const answersOffer =
-			flow.step === 'awaiting_receipt' &&
-			(session.pendingStockConfirmQty !== undefined ||
-				!!session.pendingChoiceQty);
-		if (
-			!answersOffer &&
-			/\b(cancelar|cancelalo|no\s*quiero|dejalo|olvidalo)\b/i.test(
-				normalizedText,
-			)
-		) {
+		// ── Esperando comprobante ──
+		// El comprobante (imagen o PDF) lo maneja MediaHandlerService. Un mensaje de
+		// texto en este paso no se responde aquí: pasa al NLU con el pago abierto. Así
+		// una pregunta recibe su respuesta, un cambio de medio de pago llega por el slot
+		// paymentMethod y un cambio al pedido rehace el pago
+		// (IntentHandlerService.handleWhileAwaitingReceipt).
+		if (flow.step === 'awaiting_receipt') {
+			return isFarewellOnly(normalizedText)
+				? `Con gusto. ${receiptReminder()}`
+				: null;
+		}
+
+		const answersOrder = !!session.awaitsOrderAnswer;
+		session.awaitsOrderAnswer = false;
+		const reply = await this.openai.readFlowReply(text, session.lastBotMessage ?? '');
+		if (reply.medioDePago) flow.preferredPaymentMethod = reply.medioDePago;
+		if (answersOrder && !reply.daDatos) return null;
+		if (reply.aplaza && !reply.cancela && !reply.otraCosa && !reply.daDatos) {
+			return LATER_REPLY;
+		}
+		if (reply.cancela && !reply.otraCosa) {
 			session.pendingPurchaseFlow = null;
 			return pickVariant([
 				'Entendido, no hay problema. Si más adelante necesita algo, me escribe.',
 				'Listo, lo dejamos así entonces. Cuando quiera retomarlo, aquí estoy.',
 			]);
 		}
-
-		// Si el cliente agradece en medio del flujo, reconocer y retomar el paso actual
-		if (isFarewellOnly(normalizedText)) {
-			const stepPrompts: Record<string, string> = {
-				awaiting_out_of_stock_resolution:
-					'Con gusto. ¿Seguimos con lo que hay disponible o prefiere otra opción?',
-				awaiting_quote_confirmation:
-					'Con gusto. ¿Le paso los datos para pagar lo de la cotización?',
-				awaiting_customer_data:
-					'Con gusto. Para el pedido me regala por favor su nombre completo y su cédula.',
-				awaiting_address:
-					'Con gusto. ¿Por favor me regala la dirección y la ciudad de entrega?',
-				awaiting_city_selection:
-					'Con gusto. ¿Me dice por favor en qué ciudad le hacemos la entrega?',
-				awaiting_confirmation:
-					'Con gusto. ¿Me confirma por favor si los datos están bien para seguir con el pago?',
-				awaiting_payment_confirmation:
-					'Con gusto. Cuando haga el pago, por favor me avisa.',
-				awaiting_receipt: `Con gusto. ${receiptReminder()}`,
-			};
-			return stepPrompts[flow.step] ?? 'Con gusto. Sigamos con su pedido.';
-		}
+		const acceptsOnly = reply.acepta && !reply.otraCosa && !reply.daDatos;
 
 		// ── Paso 0b: resolución de ítems sin stock suficiente ──
 		if (flow.step === 'awaiting_out_of_stock_resolution') {
 			const blockedCtx = flow.blockedItemsContext ?? [];
 
-			// Detectar intención del cliente
-			const wantsTakeAvailable =
-				/^(s[ií]|yes|vale|ok|dale|claro|listo|perfecto|bueno|de acuerdo|va|venga|inclúyel[ao]s?|incluyel[ao]s?|ponl[ao]s?|agr[eé]gal[ao]s?|ponme\s+l[ao]s?)\b/i.test(
-					normalizedText.trim(),
-				) ||
-				/\b(as[ií]|llevar\s+(los|las|el|la)?\s*(disponibles?|que\s+hay)|quiero?\s+(los|las)?\s*disponibles?|con\s+(los|las)?\s*disponibles?|tomar?\s+(los|las)?\s*disponibles?|los\s+que\s+hay|lo\s+que\s+hay)\b/i.test(
-					normalizedText,
-				);
-
 			// Detectar si el cliente pide una alternativa por nombre
-			let chosenAlternative: {
-				blockedItem: CartItem;
-				variant: {
-					variantId: string;
-					name: string;
-					stock: number;
-					unitPrice: string | null;
-				};
-			} | null = null;
-			for (const blocked of blockedCtx) {
-				for (const alt of blocked.alternatives) {
-					const altNorm = normalizeText(alt.name);
-					if (normalizedText.includes(altNorm)) {
-						chosenAlternative = { blockedItem: blocked.item, variant: alt };
-						break;
-					}
-					// Intento por palabras clave (ej: "10 kilos")
-					const altWords = altNorm.split(/\s+/).filter(w => w.length > 2);
-					if (
-						altWords.length > 0 &&
-						altWords.every(w => normalizedText.includes(w))
-					) {
-						chosenAlternative = { blockedItem: blocked.item, variant: alt };
-						break;
-					}
-				}
-				if (chosenAlternative) break;
-			}
-
-			// Construir lista de ítems final (skip es el comportamiento por defecto)
-			const updatedItems = [...(flow.items ?? [])];
-
-			if (wantsTakeAvailable) {
-				// Agregar ítems bloqueados con la cantidad disponible
-				for (const blocked of blockedCtx) {
-					if (blocked.availableStock > 0) {
-						updatedItems.push({
-							...blocked.item,
-							quantity: blocked.availableStock,
-						});
-					}
-				}
-			} else if (chosenAlternative) {
-				// Agregar la variante alternativa elegida (cantidad 1 por defecto)
-				const { blockedItem, variant } = chosenAlternative;
-				// Buscar stockItemId para la variante alternativa
-				const productEntry = session.lastProductList?.find(
-					p => p.productId === blockedItem.productId,
-				);
-				const altVariantEntry = productEntry?.variants.find(
-					v => v.variantId === variant.variantId,
-				);
-				updatedItems.push({
-					...blockedItem,
-					productVariantId: variant.variantId,
-					variantName: variant.name,
-					stockItemId: altVariantEntry?.stockItemId ?? null,
-					quantity: 1,
-					unitPrice: variant.unitPrice,
+			const chosen = blockedCtx
+				.flatMap(blocked => blocked.alternatives.map(variant => ({ blocked, variant })))
+				.find(({ variant }) => {
+					const name = normalizeText(variant.name);
+					const words = name.split(/\s+/).filter(w => w.length > 2);
+					return (
+						normalizedText.includes(name) ||
+						(words.length > 0 && words.every(w => normalizedText.includes(w)))
+					);
 				});
+			// Pide o pregunta otra cosa: lo agotado sigue por resolver, no se descarta callado
+			if (!chosen && (reply.otraCosa || (!reply.acepta && !reply.rechaza))) return null;
+			// "No" a "ya no me queda, ¿seguimos sin eso?": no quiere seguir así
+			if (!chosen && !reply.acepta && blockedCtx.every(b => b.availableStock === 0)) {
+				session.pendingPurchaseFlow = null;
+				session.cart = [...(flow.items ?? [])];
+				return 'Claro. ¿Qué le cambio o qué le agrego al pedido?';
 			}
-			// else wantsSkip (o por defecto): no agregar los bloqueados
 
-			flow.items = updatedItems;
-			flow.blockedItemsContext = undefined;
-
-			// Continuar con el flujo de compra normal
-			const localPhone =
-				flow.collectedData?.phoneNumber ?? stripCallingCode(phoneNumber);
-			const existingCustomer = await this.customerService.findByPhone(
-				localPhone,
-				isoCode,
-			);
-
-			if (existingCustomer) {
-				flow.collectedData = {
-					fullName: existingCustomer.fullName,
-					dni: existingCustomer.dni,
-					phoneNumber: localPhone,
-					location: existingCustomer.location,
-					cityId: existingCustomer.cityId,
-					cityName: existingCustomer.cityName
-						? `${existingCustomer.cityName}${existingCustomer.regionName ? `, ${existingCustomer.regionName}` : ''}`
-						: undefined,
-					customerId: existingCustomer.id,
-					personId: existingCustomer.personId,
-				};
-				flow.step = 'awaiting_confirmation';
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'existing_customer_purchase_confirmation',
-						cart: updatedItems,
-						currency,
-						purchaseFlowData: flow.collectedData,
-					})
-					.catch(
-						() =>
-							'Ya tengo sus datos de la vez pasada. ¿Seguimos con esos para el pago?',
-					);
-			} else {
-				flow.collectedData = { phoneNumber: localPhone };
-				flow.step = 'awaiting_customer_data';
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'purchase_intent',
-					})
-					.catch(
-						() =>
-							'Perfecto. Para el pedido me regala su nombre completo y su cédula, por favor.',
-					);
+			const items = [...(flow.items ?? [])];
+			if (chosen) {
+				const { item } = chosen.blocked;
+				const entry = session.lastProductList
+					?.find(p => p.productId === item.productId)
+					?.variants.find(v => v.variantId === chosen.variant.variantId);
+				items.push({
+					...item,
+					productVariantId: chosen.variant.variantId,
+					variantName: chosen.variant.name,
+					stockItemId: entry?.stockItemId ?? null,
+					quantity: Math.min(item.quantity, chosen.variant.stock),
+					unitPrice: chosen.variant.unitPrice,
+				});
+				// Los demás agotados se siguen preguntando: no se quitan callados
+				const others = blockedCtx.filter(b => b !== chosen.blocked);
+				if (others.length > 0) {
+					flow.items = items;
+					flow.blockedItemsContext = others;
+					return `Listo, le incluyo ${item.productName} ${chosen.variant.name}.\n\n${buildOutOfStockResolutionMessage(others)}`;
+				}
+			} else if (reply.acepta) {
+				for (const { item, availableStock } of blockedCtx) {
+					if (availableStock > 0) items.push({ ...item, quantity: availableStock });
+				}
 			}
+			session.cart = items;
+			if (items.length === 0) {
+				session.pendingPurchaseFlow = null;
+				return 'Listo, eso no se lo incluyo. ¿Le ayudo con otra cosa?';
+			}
+			session.givenData = {
+				...session.givenData,
+				paymentMethod: flow.preferredPaymentMethod,
+			};
+			return this.startCheckout(session, phoneNumber, 'purchase', isoCode, currency, items);
 		}
 
 		// ── Paso 0: confirmar si procede desde la cotización existente ──
 		if (flow.step === 'awaiting_quote_confirmation') {
-			// Los datos ya fueron confirmados en el flujo de cotización. Interpretamos la
-			// respuesta del cliente con el modelo (no por regex) para distinguir entre
-			// aceptar, aplazar/rechazar o querer corregir algún dato.
-			const decision = await this.openai.classifyConfirmationReply(
-				text,
-				session.lastBotMessage ??
-					'¿Le paso los datos para el pago?',
-			);
-
-			// El cliente aplaza o no desea continuar ahora → no mostrar el pago.
-			// Cerramos el flujo de compra para no quedar esperando un pago que no llega
-			// y nos despedimos con calidez, dejando la puerta abierta.
-			if (decision === 'decline') {
-				session.pendingPurchaseFlow = null;
-				return await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'farewell',
-						lastBotMessage: session.lastBotMessage ?? undefined,
-					})
-					.catch(
-						() =>
-							'¡Claro que sí! Aquí estaré cuando decida. Que tenga un buen día 🙌',
-					);
-			}
-
-			const isConfirm = decision === 'confirm';
-
-			if (isConfirm) {
-				// Cargar items de la cotización
-				const quoteResult = await this.quoteService.getOne(flow.quoteSerial!);
-				if (quoteResult.status === 200 && quoteResult.quote) {
-					const quote = quoteResult.quote;
-					const quoteItemsArr: Array<{
-						name: string;
-						quantity: number;
-						price: number;
-						productVariantId?: string;
-						stockItemId?: string;
-					}> = (quote.items ?? quote.quoteItems ?? []) as Array<{
-						name: string;
-						quantity: number;
-						price: number;
-						productVariantId?: string;
-						stockItemId?: string;
-					}>;
-					const items: CartItem[] = quoteItemsArr.map(qi => ({
-						productId: '',
-						productVariantId: qi.productVariantId ?? '',
-						stockItemId: qi.stockItemId ?? undefined,
-						productName: qi.name,
-						quantity: qi.quantity,
-						unitPrice: String(qi.price),
-						currency,
-					}));
-					const { total } = calculateTotals(quote);
-					flow.items = items;
-					flow.total = total;
-					flow.currency = currency;
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					flow.quoteStockId = (quote as any).stockId ?? undefined;
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					flow.quoteShopId = (quote as any).shopId ?? undefined;
-					flow.purchaseFromQuote = true;
-					console.log(
-						`[WhatsApp Agent] Quote items loaded for purchase: ${items.length} items, stockId=${flow.quoteStockId}, shopId=${flow.quoteShopId}`,
-					);
-					// Usar datos del cliente de la cotización si aún no los tenemos
-					// (caso típico: el cliente retomó la compra tras volver a escribir,
-					// el flujo solo traía quoteId/quoteSerial). Resolvemos personId desde
-					// customerId porque billing → customerService.update lo necesita; sin él
-					// la facturación falla y la cotización no se elimina.
-					if (!flow.collectedData) {
-						let resolvedPersonId: string | undefined;
-						if (quote.customerId) {
-							const customerRecord = await CustomerModel.findByPk(
-								quote.customerId,
-								{ attributes: ['personId'] },
-							);
-							if (customerRecord) {
-								resolvedPersonId = customerRecord.get('personId') as string;
-							}
-						}
-						flow.collectedData = {
-							fullName: quote.fullName,
-							dni: quote.dni,
-							phoneNumber: quote.phoneNumber,
-							location: quote.location,
-							cityId: quote.cityId,
-							cityName: quote.cityName
-								? `${quote.cityName}${quote.regionName ? `, ${quote.regionName}` : ''}`
-								: undefined,
-							customerId: quote.customerId ?? undefined,
-							personId: resolvedPersonId,
-						};
-					}
-				}
-
-				// Mostrar el pago por transferencia (QR por defecto) y esperar comprobante.
-				return await this.presentQuotePurchasePayment(
+			if (acceptsOnly) {
+				return this.presentQuotePurchasePayment(
 					session,
 					phoneNumber,
 					botPhoneNumberId,
 					countryInfo,
 				);
+			}
+			// Corrige un dato: la cotización ya no sirve, la compra sigue con el dato nuevo
+			if (reply.daDatos && !reply.otraCosa && session.quotedCart?.length) {
+				session.cart = session.quotedCart;
+				session.lastQuoteId = undefined;
+				session.lastQuoteSerial = undefined;
+				Object.assign(flow, {
+					step: 'awaiting_confirmation',
+					items: session.cart.map(i => ({ ...i })),
+					total: undefined,
+					purchaseFromQuote: false,
+					quoteId: undefined,
+					quoteSerial: undefined,
+				});
+			} else if (reply.rechaza && !reply.otraCosa) {
+				session.pendingPurchaseFlow = null;
+				return pickVariant([
+					'Claro, sin problema. Ahí le queda la cotización; cuando quiera pagar, me escribe.',
+					'Listo, no hay afán. Cuando se decida, me escribe y le paso los datos para el pago.',
+				]);
 			} else {
-				// El cliente no quiere usar la cotización → iniciar flujo con datos nuevos
-				// Cargar ítems de la cotización antes de limpiar la referencia para que
-				// estén disponibles en el paso awaiting_confirmation (el carrito fue vaciado
-				// al generar la cotización y session.cart = [] en este punto).
-				if (flow.quoteSerial && (!flow.items || flow.items.length === 0)) {
-					const savedSerial = flow.quoteSerial;
-					const quoteResult = await this.quoteService.getOne(savedSerial);
-					if (quoteResult.status === 200 && quoteResult.quote) {
-						const quote = quoteResult.quote;
-						const rejectedQuoteItems: Array<{
-							name: string;
-							quantity: number;
-							price: number;
-							productVariantId?: string;
-							stockItemId?: string;
-						}> = (quote.items ?? quote.quoteItems ?? []) as Array<{
-							name: string;
-							quantity: number;
-							price: number;
-							productVariantId?: string;
-							stockItemId?: string;
-						}>;
-						flow.items = rejectedQuoteItems.map(qi => ({
-							productId: '',
-							productVariantId: qi.productVariantId ?? '',
-							stockItemId: qi.stockItemId ?? undefined,
-							productName: qi.name,
-							quantity: qi.quantity,
-							unitPrice: String(qi.price),
-							currency,
-						}));
-						const { total } = calculateTotals(quote);
-						flow.total = total;
-						flow.currency = currency;
-					}
+				if (isFarewellOnly(normalizedText)) {
+					return 'Con gusto. ¿Le paso los datos para pagar lo de la cotización?';
 				}
-
-				const localPhone = stripCallingCode(phoneNumber);
-				flow.purchaseFromQuote = false;
-				flow.quoteId = undefined;
-				flow.quoteSerial = undefined;
-
-				// Verificar si ya existe el cliente
-				const existingCustomer = await this.customerService.findByPhone(
-					localPhone,
-					isoCode,
-				);
-				if (existingCustomer) {
-					flow.collectedData = {
-						fullName: existingCustomer.fullName,
-						dni: existingCustomer.dni,
-						phoneNumber: localPhone,
-						location: existingCustomer.location,
-						cityId: existingCustomer.cityId,
-						cityName: existingCustomer.cityName
-							? `${existingCustomer.cityName}${existingCustomer.regionName ? `, ${existingCustomer.regionName}` : ''}`
-							: undefined,
-						customerId: existingCustomer.id,
-						personId: existingCustomer.personId,
-					};
-					flow.step = 'awaiting_confirmation';
-					return await this.openai
-						.generateReply({
-							userMessage: text,
-							intent: 'existing_customer_purchase_confirmation',
-							cart: flow.items ?? session.cart,
-							currency,
-							purchaseFlowData: flow.collectedData,
-						})
-						.catch(
-							() =>
-								'Ya tengo sus datos de la vez pasada. ¿Seguimos con esos para el pago?',
-						);
-				} else {
-					flow.collectedData = { phoneNumber: localPhone };
-					flow.step = 'awaiting_customer_data';
-					return await this.openai
-						.generateReply({
-							userMessage: text,
-							intent: 'purchase_intent',
-						})
-						.catch(
-							() =>
-								'Claro. Para el pedido me regala su nombre completo y su cédula, por favor.',
-						);
-				}
+				return null;
 			}
 		}
 
-		// ── Paso 1-3: recopilación de datos del cliente (reutiliza lógica común) ──
-		const commonReply = await this.handleCommonCollectionSteps(
-			flow,
-			text,
-			normalizedText,
-			flow.items ?? session.cart ?? [],
-			currency,
-			'awaiting_purchase_confirmation',
-			'purchaseFlowData',
-			isoCode,
-		);
-		if (commonReply !== null) return commonReply;
-
-		// ── Paso 4: confirmación de datos antes del pago ──
-		if (flow.step === 'awaiting_confirmation') {
-			const startsAffirmative =
-				/^(si|sí|vale|ok|dale|claro|listo|perfecto|bueno|confirmo|de acuerdo|va|venga|correcto|todo bien|esta bien|nada)\b/i.test(
-					normalizedText.trim(),
-				);
-			const hasCorrection =
-				/\b(cambiar|cambio|cambia|corregir|corrige|modificar|modifica|pero|mal|error|falta|no es|en vez de|en lugar de|la cedula|el nombre|la direccion|el telefono|el numero)\b/i.test(
-					normalizedText,
-				);
-			const looksLikeDniCorrection =
-				!startsAffirmative && /\b\d{6,12}\b/.test(normalizedText);
-			const isConfirm =
-				startsAffirmative && !hasCorrection && !looksLikeDniCorrection;
-
-			if (!isConfirm) {
-				const correctionResult = await this.openai.extractQuoteCorrection(
+		// ── Pasos 1-4: datos del cliente y confirmación ──
+		if (flow.step !== 'awaiting_payment_confirmation') {
+			if (isFarewellOnly(normalizedText) && !reply.acepta) {
+				return `Con gusto. ${this.pendingQuestion(flow, 'purchase')}`;
+			}
+			if (flow.step !== 'awaiting_confirmation' || !acceptsOnly) {
+				return this.handleCollectionReply(
+					session,
+					flow,
+					'purchase',
 					text,
-					flow.collectedData ?? {},
+					normalizedText,
+					reply,
+					flow.items ?? session.cart ?? [],
+					currency,
+					isoCode,
 				);
-				let dataChanged = false;
-				if (correctionResult.fullName) {
-					flow.collectedData = {
-						...flow.collectedData,
-						fullName: correctionResult.fullName,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.dni) {
-					flow.collectedData = {
-						...flow.collectedData,
-						dni: correctionResult.dni,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.phoneNumber) {
-					flow.collectedData = {
-						...flow.collectedData,
-						phoneNumber: correctionResult.phoneNumber,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.location) {
-					flow.collectedData = {
-						...flow.collectedData,
-						location: correctionResult.location,
-					};
-					dataChanged = true;
-				}
-				if (correctionResult.city) {
-					const resolved = await this.resolveCity(
-						correctionResult.city,
-						isoCode,
-					);
-					if (resolved.city) {
-						const city = resolved.city;
-						flow.collectedData = {
-							...flow.collectedData,
-							cityId: city.id,
-							cityName: `${city.name}, ${city.regionName}`,
-						};
-						dataChanged = true;
-					} else if (resolved.candidates.length > 0) {
-						flow.cityCandidates = resolved.candidates;
-						flow.step = 'awaiting_city_selection';
-						return this.cityQuestion(resolved.candidates);
-					}
-				}
-				if (dataChanged) {
-					return await this.openai
-						.generateReply({
-							userMessage: text,
-							intent: 'awaiting_purchase_confirmation',
-							cart: flow.items ?? session.cart,
-							currency,
-							purchaseFlowData: flow.collectedData,
-							lastBotMessage: session.lastBotMessage ?? undefined,
-						})
-						.catch(() => 'Listo, quedó corregido. ¿Seguimos con estos datos?');
-				}
-
-				// Any other message (cart edits, product adds/removes) → let the normal pipeline handle it
-				return null;
 			}
 
-			// Confirmado — generar items y total si no están aún
-			if (!flow.items || flow.items.length === 0) {
-				flow.items = session.cart ?? [];
-			}
-			if (flow.total == null) {
-				flow.total = flow.items.reduce((sum, item) => {
-					return (
-						sum +
-						(item.unitPrice ? parseFloat(item.unitPrice) * item.quantity : 0)
-					);
-				}, 0);
-				flow.currency = currency;
-			}
-
+			// Confirmado: el total sale de los ítems que acaba de ver
+			if (!flow.items?.length) flow.items = session.cart ?? [];
+			flow.total = flow.items.reduce(
+				(sum, i) => sum + (i.unitPrice ? parseFloat(i.unitPrice) * i.quantity : 0),
+				0,
+			);
+			flow.currency = currency;
 			return this.presentPayment({
 				flow,
 				session,
@@ -1391,16 +1062,6 @@ export class FlowsService {
 			flow.step = 'awaiting_receipt';
 			return receiptReminder();
 		}
-
-		// ── Paso 6: esperando recibo ──
-		// El comprobante (imagen o PDF) lo maneja MediaHandlerService. Un mensaje de
-		// texto en este paso no se responde aquí: pasa al NLU con el pago abierto.
-		// Así una pregunta recibe su respuesta, un cambio de medio de pago llega
-		// por el slot paymentMethod y un cambio al pedido rehace el pago
-		// (IntentHandlerService.handleWhileAwaitingReceipt). Antes, todo lo que no
-		// fuera una palabra clave de medio de pago recibía "necesitamos el
-		// comprobante".
-		if (flow.step === 'awaiting_receipt') return null;
 
 		return null;
 	};

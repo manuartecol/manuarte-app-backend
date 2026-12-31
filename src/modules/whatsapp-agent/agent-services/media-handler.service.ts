@@ -9,6 +9,8 @@ import { BillingService } from '../../billing/service';
 import { BillingStatus, PaymentMethod } from '../../billing/types';
 import { isStaffAvailable } from '../utils';
 import { UserSession } from '../types';
+import { OpenAIService } from '../openai.service';
+import { receiptProblem, ReceiptReading } from '../helpers/receipt';
 import { StockItemModel } from '../../stock-item/model';
 import { ProductVariantModel } from '../../product-variant/model';
 
@@ -24,6 +26,12 @@ type LeaveMediaToStaffFn = (
 	label: string,
 ) => Promise<void>;
 
+type LeaveReceiptToStaffFn = (
+	phoneNumber: string,
+	botPhoneNumberId: string,
+	error: unknown,
+) => Promise<void>;
+
 export class MediaHandlerService {
 	constructor(
 		private countryService: CountryService,
@@ -33,6 +41,8 @@ export class MediaHandlerService {
 		private billingService: BillingService,
 		private aiStateService: AiStateService,
 		private leaveMediaToStaff: LeaveMediaToStaffFn,
+		private openai: OpenAIService,
+		private leaveReceiptToStaff: LeaveReceiptToStaffFn,
 	) {}
 
 	handleIncomingImage = (
@@ -124,6 +134,33 @@ export class MediaHandlerService {
 			`[WhatsApp Agent] Receipt received: phoneNumber=${phoneNumber}, shopId=${shopId}, stockId=${stockId}, itemCount=${flow.items?.length ?? 0}, quoteId=${flow.quoteId ?? 'N/A'}`,
 		);
 
+		let receipt: ReceiptReading;
+		try {
+			receipt = await this.openai.readReceipt(
+				await this.whatsAppService.downloadMedia(mediaId, botPhoneNumberId),
+			);
+		} catch (error) {
+			// Sin poder leerlo no se sabe si es un pago: tampoco se le dice que lo sea
+			console.error('[WhatsApp Agent] Could not read receipt:', error);
+			await this.leaveMediaToStaff(phoneNumber, botPhoneNumberId, label);
+			return;
+		}
+		if (receipt.tipo === 'otro') {
+			await this.leaveMediaToStaff(phoneNumber, botPhoneNumberId, label);
+			return;
+		}
+
+		const problem = receiptProblem(receipt, {
+			total: flow.total,
+			currency: flow.currency ?? 'USD',
+			isoCode: line?.isoCode ?? 'CO',
+		});
+		if (problem) {
+			await this.closePurchase(session, botPhoneNumberId, phoneNumber);
+			await this.leaveReceiptToStaff(phoneNumber, botPhoneNumberId, `Receipt: ${problem}`);
+			return;
+		}
+
 		// Enriquecer items: para items con productVariantId pero sin stockItemId, buscar stockItemId
 		const enrichedItems = await Promise.all(
 			(flow.items ?? []).map(async item => {
@@ -161,8 +198,17 @@ export class MediaHandlerService {
 		const allItemsValid =
 			validItems.length > 0 && validItems.length === enrichedItems.length;
 
+		// Leer el comprobante toma segundos: un vendedor pudo tomar el chat mientras tanto
+		if (await this.aiStateService.isPaused(botPhoneNumberId, phoneNumber)) {
+			await this.leaveMediaToStaff(phoneNumber, botPhoneNumberId, label);
+			return;
+		}
+
 		let billSerial: string | undefined;
-		if (allItemsValid && shopId && stockId && flow.paymentRef) {
+		let billingError: unknown = 'Billing skipped: incomplete order data';
+		if (!(await this.aiStateService.claimReceipt(botPhoneNumberId, receipt.referencia!))) {
+			billingError = 'Receipt: reference already used';
+		} else if (allItemsValid && shopId && stockId && flow.paymentRef) {
 			try {
 				const billingResult = await this.billingService.create({
 					billingData: {
@@ -217,6 +263,7 @@ export class MediaHandlerService {
 				);
 			} catch (billingErr) {
 				console.error('[WhatsApp Agent] Error creating billing:', billingErr);
+				billingError = billingErr;
 			}
 		} else if (!allItemsValid) {
 			const itemDetails = enrichedItems
@@ -230,6 +277,13 @@ export class MediaHandlerService {
 			);
 		}
 
+		// Sin factura no hay compra confirmada: lo resuelve un vendedor
+		if (!billSerial) {
+			await this.closePurchase(session, botPhoneNumberId, phoneNumber);
+			await this.leaveReceiptToStaff(phoneNumber, botPhoneNumberId, billingError);
+			return;
+		}
+
 		// El aviso de pedido nuevo a la tienda se retiró: con Coexistence el
 		// personal ya ve el comprobante y la confirmación en este mismo chat, y
 		// la línea del agente es la propia tienda, así que el aviso se enviaría a
@@ -237,7 +291,7 @@ export class MediaHandlerService {
 		// IA sin duplicar lo que ya está a la vista.
 
 		// Eliminar cotización si se creó la factura exitosamente
-		if (billSerial && flow.quoteId) {
+		if (flow.quoteId) {
 			await this.quoteService
 				.delete(flow.quoteId)
 				.catch(e =>
@@ -251,18 +305,11 @@ export class MediaHandlerService {
 			);
 		}
 
-		// Clear flow, cart y la referencia a la cotización: la compra ya se completó
-		// (y la cotización fue eliminada). Si no limpiamos lastQuoteId/lastQuoteSerial,
-		// un saludo posterior re-ofrecería esa cotización ya consumida.
-		session.pendingPurchaseFlow = null;
-		session.cart = [];
-		session.lastQuoteId = undefined;
-		session.lastQuoteSerial = undefined;
 		// Marca la compra como recién completada: el cierre/saludo siguiente debe sonar a
 		// "gracias por su compra / un gusto atenderlo", no a "me avisa cualquier cosa".
 		session.lastPurchaseAt = Date.now();
 
-		await saveSession(botPhoneNumberId, phoneNumber, session);
+		await this.closePurchase(session, botPhoneNumberId, phoneNumber);
 
 		// Sin citar el horario: en un festivo o un domingo se contradiría.
 		const offHoursNote = !isStaffAvailable(line?.isoCode)
@@ -276,5 +323,22 @@ export class MediaHandlerService {
 			`\n\n¡Gracias por su compra! 🎉`;
 
 		await this.sendReply(phoneNumber, botPhoneNumberId, reply);
+	};
+
+	/**
+	 * El cliente ya pagó: ni el pedido ni la cotización se le vuelven a ofrecer, aunque
+	 * la factura la termine haciendo un vendedor.
+	 */
+	private closePurchase = async (
+		session: UserSession,
+		botPhoneNumberId: string,
+		phoneNumber: string,
+	): Promise<void> => {
+		session.pendingPurchaseFlow = null;
+		session.cart = [];
+		session.lastQuoteId = undefined;
+		session.lastQuoteSerial = undefined;
+		session.quotedCart = undefined;
+		await saveSession(botPhoneNumberId, phoneNumber, session);
 	};
 }

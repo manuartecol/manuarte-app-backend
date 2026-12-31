@@ -18,6 +18,9 @@ export const OFFICE_HOURS = {
 		timeZone: 'America/Bogota',
 		weekdays: { open: 8 * 60, close: 17 * 60 }, // lunes a viernes 8:00–17:00
 		saturday: { open: 9 * 60, close: 14 * 60 }, // sábado 9:00–14:00
+		// Lunes a viernes cierran a mediodía. Gema sigue atendiendo: solo cambia lo
+		// que promete al pasar la conversación a un vendedor (`isLunchBreak()`).
+		lunch: { open: 12 * 60, close: 13 * 60 },
 		// Solo Colombia tiene tabla de festivos; Ecuador tiene otros.
 		usesColombianHolidays: true,
 	},
@@ -25,6 +28,7 @@ export const OFFICE_HOURS = {
 		timeZone: 'America/Guayaquil',
 		weekdays: { open: 9 * 60, close: 18 * 60 }, // lunes a viernes 9:00–18:00
 		saturday: { open: 9 * 60, close: 14 * 60 }, // sábado 9:00–14:00
+		lunch: null,
 		usesColombianHolidays: false,
 	},
 } as const;

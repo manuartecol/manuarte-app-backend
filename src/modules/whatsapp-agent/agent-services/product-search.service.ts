@@ -4,7 +4,9 @@ import { ProductModel } from '../../product/model';
 import { ProductVariantModel } from '../../product-variant/model';
 import { StockItemModel } from '../../stock-item/model';
 import { WhatsAppLogService } from '../logging/log.service';
+import type { OpenAIService } from '../openai.service';
 import {
+	AiUnavailableError,
 	formatPrice,
 	normalizeText,
 	stemTerm,
@@ -33,6 +35,7 @@ import {
 	unsaidNameWords,
 	mentionHasAmount,
 	detectRequestedMeasure,
+	parseVariantMeasure,
 	resolveVariantByMeasure,
 	resolveVariant,
 	allHintWordsMatch,
@@ -78,7 +81,10 @@ const MEASURE_TOKEN =
 const FORM_TOKEN = /^(bloque|bloques|caja|cajas|bulto|bultos|paca|pacas)$/i;
 
 export class ProductSearchService {
-	constructor(private logService: WhatsAppLogService) {}
+	constructor(
+		private logService: WhatsAppLogService,
+		private openai: Pick<OpenAIService, 'pickCatalogMatches'>,
+	) {}
 
 	filterCartItemsByStock = async (
 		cartItems: CartItem[],
@@ -264,13 +270,12 @@ export class ProductSearchService {
 			return null;
 		}
 
-		// Sin hint de variante → la opción disponible de menor precio
-		const cheapest = [...candidates].sort(
-			(a, b) => Number(a.variant.price) - Number(b.variant.price),
-		)[0];
+		// Con varias presentaciones y sin decir cuál no se elige por el cliente: la
+		// búsqueda se las vuelve a mostrar
+		if (candidates.length > 1) return null;
 		return {
-			product: cheapest.entry,
-			variant: cheapest.variant,
+			product: candidates[0].entry,
+			variant: candidates[0].variant,
 			units: 1,
 		};
 	};
@@ -307,6 +312,7 @@ export class ProductSearchService {
 				measure && fits.length === 0
 					? `El cliente pidió ${formatMeasureAmount(measure)} de "${hint}" y ninguna presentación suma esa cantidad exacta. Díselo en una frase y ofrécele lo que hay.`
 					: undefined,
+			noExactMeasure: measure && fits.length === 0 ? measure : undefined,
 			options,
 		};
 	};
@@ -377,8 +383,14 @@ export class ProductSearchService {
 			inCart?: number;
 			mode?: 'increase' | 'set';
 		}>;
+		/** Lo que no está en el catálogo: hay que decírselo, no callarlo */
+		notFound: string[];
+		/** Lo que se armó con varios envases pequeños ("100 ml" → 5 de 20 ml) */
+		conversions: Array<{ name: string; asked: string; units: number; size: string }>;
 	}> => {
 		let added = 0;
+		const notFound: string[] = [];
+		const conversions: Array<{ name: string; asked: string; units: number; size: string }> = [];
 		const outOfStock: string[] = [];
 		const outOfStockDetails: Array<{
 			name: string;
@@ -480,6 +492,15 @@ export class ProductSearchService {
 			}
 			const cartQty =
 				mode === 'quote' ? unitsRequested : Math.min(unitsRequested, stock);
+			const size = parseVariantMeasure(variant.name);
+			if (isTotal && unitsAsked > 2 && size && size.base < 1000) {
+				conversions.push({
+					name: product.name,
+					asked: formatMeasureAmount({ ...size, base: size.base * unitsAsked }),
+					units: unitsAsked,
+					size: variant.name,
+				});
+			}
 			addToCart(session, product, cartQty, currency, variant);
 			added++;
 			if (stock < unitsRequested) {
@@ -552,6 +573,8 @@ export class ProductSearchService {
 							currentStock: 0,
 							alternatives: [],
 						});
+					} else {
+						notFound.push(item.productHint);
 					}
 					continue;
 				}
@@ -581,6 +604,17 @@ export class ProductSearchService {
 						}),
 					);
 					if (fitting.length === 1) matching = fitting;
+				}
+				if (result.picked) {
+					productChoices.push({
+						...choiceFrom(item.productHint, qtyRequested, result.products, listMeasure),
+						picked: true,
+					});
+					continue;
+				}
+				// Ninguno tiene todas las palabras y hay varios: tampoco se toma el primero
+				if (matching.length === 0 && result.products.length > 1) {
+					matching = result.products;
 				}
 				if (matching.length > 1) {
 					productChoices.push(
@@ -806,11 +840,13 @@ export class ProductSearchService {
 						product,
 						item.variantHint,
 						normalizeText(item.productHint),
+						true,
 					);
 					if (resolved) {
 						addResolved(product, resolved, qty);
-					} else if (product.variants.length === 1) {
-						addResolved(product, product.variants[0], qty);
+					} else {
+						// "Azul" y no hay azul: se le muestran las que hay, no se elige otra
+						productChoices.push(choiceFrom(item.productHint, qty, [product]));
 					}
 				} else if (product.variants.length === 1) {
 					addResolved(product, product.variants[0], qty);
@@ -830,6 +866,8 @@ export class ProductSearchService {
 					`[WhatsApp Agent] Error processing product list item: "${item.productHint}"`,
 					err,
 				);
+				if (err instanceof AiUnavailableError) throw err;
+				throw new AiUnavailableError('search', err);
 			}
 		}
 		return {
@@ -840,6 +878,8 @@ export class ProductSearchService {
 			bulkUnavailable,
 			productChoices,
 			stockShortages,
+			notFound,
+			conversions,
 		};
 	};
 
@@ -881,7 +921,7 @@ export class ProductSearchService {
 			amount?: string;
 		}> = entries.map(() => ({}));
 		const catalogNames = async (phrase: string): Promise<string[]> => {
-			const found = await this.buildProductReply(phrase, countryInfo, phrase);
+			const found = await this.buildProductReply(phrase, countryInfo, phrase, undefined, true);
 			return [
 				...new Set(
 					[
@@ -899,12 +939,16 @@ export class ProductSearchService {
 		// son las que el NLU recortó o confundió.
 		const claimed = new Set<number>();
 		const settled = entries.map(e => {
-			const own = productMentions(normalizedText, e.target).find(
-				m =>
-					!claimed.has(m.start) &&
-					!(e.adds && isRejectedMention(m)) &&
-					covers(e.target, m.words).length === 0,
-			);
+			// La que más palabras suyas tiene: en "glicerina blanca, arcilla blanca" la
+			// arcilla no es la primera "blanca"
+			const [own] = productMentions(normalizedText, e.target)
+				.filter(
+					m =>
+						!claimed.has(m.start) &&
+						!(e.adds && isRejectedMention(m)) &&
+						covers(e.target, m.words).length === 0,
+				)
+				.sort((a, b) => b.words.length - a.words.length || a.start - b.start);
 			if (own) claimed.add(own.start);
 			return own;
 		});
@@ -936,8 +980,13 @@ export class ProductSearchService {
 				tries.push(...others.map(o => [...o, ...said]), [family, ...said]);
 			}
 			if (loose.length > 0) tries.push([family, ...said, ...loose], [family, ...loose]);
+			// "Arcilla blanca" no se puede volver "arcilla": lo que dijo no se le quita
+			const kept = unsaidNameWords(target, []).filter(w =>
+				(mention?.words ?? tokens).some(t => fuzzyWordMatch(t, w)),
+			);
 			for (const words of tries.map(t => [...new Set(t)])) {
 				const phrase = words.join(' ');
+				if (covers(phrase, kept).length > 0) continue;
 				const names = await catalogNames(phrase);
 				if (names.length > 0) return names.length === 1 ? names[0] : phrase;
 			}
@@ -1074,7 +1123,7 @@ export class ProductSearchService {
 		if (words.length === 0) return null;
 		const family = normalizeText(productName).split(/\s+/)[0];
 		const phrase = [...new Set([family, ...words])].join(' ');
-		const found = await this.buildProductReply(phrase, countryInfo, phrase);
+		const found = await this.buildProductReply(phrase, countryInfo, phrase, undefined, true);
 		const products = found.products.filter(
 			p => p.name !== productName && allHintWordsMatch(phrase, p.name),
 		);
@@ -1113,6 +1162,8 @@ export class ProductSearchService {
 		// jabon" y "para velas" (ej. colorantes), prioriza los que calzan con lo que el
 		// cliente está haciendo. Solo reordena (los demás quedan en remainingProducts).
 		craftContext?: 'jabon' | 'vela',
+		/** Solo los que tienen todas las palabras, sin buscar parecidos */
+		exactOnly = false,
 	): Promise<{
 		replyText: string;
 		searchTerms: string[];
@@ -1121,6 +1172,8 @@ export class ProductSearchService {
 		products: ProductListEntry[];
 		remainingProducts: ProductListEntry[];
 		outOfStockProductName?: string;
+		/** Ninguno tenía todas las palabras: son los que el modelo reconoció como lo pedido */
+		picked?: boolean;
 	}> => {
 		const stopWords = [
 			// intención
@@ -1288,6 +1341,7 @@ export class ProductSearchService {
 				...new Set(
 					andSearchTerms
 						.filter(t => !FORM_TOKEN.test(t))
+						.flatMap(t => SYNONYM_REPLACEMENTS[stemTerm(t)] ?? [t])
 						.map(t => stemTerm(t)),
 				),
 			];
@@ -1324,11 +1378,10 @@ export class ProductSearchService {
 				attributes: ['id', 'name', 'description'],
 				where: {
 					name: { [Op.notILike]: 'flete' },
-					[Op.and]: effectiveTermsPerSearch.map((terms, idx) => {
-						const variantPids = [
-							...(productIdsByVariantStem.get(stemTerm(andSearchTerms[idx])) ??
-								new Set<string>()),
-						];
+					[Op.and]: effectiveTermsPerSearch.map(terms => {
+						const variantPids = terms.flatMap(term => [
+							...(productIdsByVariantStem.get(stemTerm(term)) ?? []),
+						]);
 						return {
 							[Op.or]: [
 								...terms.map(term =>
@@ -1351,56 +1404,64 @@ export class ProductSearchService {
 				include: [variantInclude],
 				limit: 20,
 			});
+			const picked = products.length === 0;
 
-			// Términos de sinónimos puros (no originales)
-			const synonymOnlyTerms = expandedTerms.filter(
-				t => !searchTerms.includes(t),
-			);
-
-			// Expandir sinónimos como OR alternativo SOLO cuando la búsqueda AND no encontró nada.
-			// Si el AND ya encontró el producto específico (ej: "cera de palma" → "Cera de Palma / de Vaso"),
-			// no agregar sinónimos genéricos (ej: "soya", "parafina") que contaminarían los resultados.
-			if (synonymOnlyTerms.length > 0 && products.length === 0) {
-				const synonymProducts = await ProductModel.findAll({
-					attributes: ['id', 'name', 'description'],
-					where: {
-						name: { [Op.notILike]: 'flete' },
-						[Op.or]: synonymOnlyTerms.map(term =>
-							sequelize.where(
-								sequelize.fn('unaccent', sequelize.col('ProductModel.name')),
-								{ [Op.iLike]: `%${stemTerm(term)}%` },
-							),
+			// Ninguno tiene todas las palabras. Mostrar los que tienen cualquiera ofrecía un
+			// tensioactivo a quien pidió fragancia de coco: se juntan los de cada palabra y
+			// el modelo dice cuáles son de verdad lo que pide. Puede no ser ninguno.
+			if (picked && !exactOnly) {
+				const perTerm = await Promise.all(
+					expandedTerms
+						.filter(t => !MEASURE_TOKEN.test(t) && !FORM_TOKEN.test(t))
+						.flatMap(t => SYNONYM_REPLACEMENTS[stemTerm(t)] ?? [t])
+						.map(term =>
+							ProductModel.findAll({
+								attributes: ['id', 'name', 'description'],
+								where: {
+									name: { [Op.notILike]: 'flete' },
+									[Op.and]: [
+										sequelize.where(
+											sequelize.fn('unaccent', sequelize.col('ProductModel.name')),
+											{ [Op.iLike]: `%${stemTerm(term)}%` },
+										),
+									],
+								},
+								include: [variantInclude],
+								limit: 40,
+							}),
 						),
-					},
-					include: [variantInclude],
-					limit: 20,
-				});
-				// Fusionar deduplicando por id
-				const existingIds = new Set(products.map(p => p.id));
-				for (const p of synonymProducts) {
-					if (!existingIds.has(p.id)) products.push(p);
-				}
-			}
-
-			// Fallback OR: si no encontró nada con AND ni con sinónimos, buscar con cualquier término original
-			if (products.length === 0 && searchTerms.length > 1) {
-				console.log(
-					'[WhatsApp Agent] AND search returned 0 results, trying OR fallback.',
 				);
-				products = await ProductModel.findAll({
-					attributes: ['id', 'name', 'description'],
-					where: {
-						name: { [Op.notILike]: 'flete' },
-						[Op.or]: expandedTerms.map(term =>
-							sequelize.where(
-								sequelize.fn('unaccent', sequelize.col('ProductModel.name')),
-								{ [Op.iLike]: `%${stemTerm(term)}%` },
-							),
-						),
-					},
-					include: [variantInclude],
-					limit: 20,
-				});
+				const stems = expandedTerms
+					.flatMap(t => SYNONYM_REPLACEMENTS[stemTerm(t)] ?? [t])
+					.map(stemTerm);
+				// "Gel" también aparece dentro de "angelito": solo cuenta al inicio de palabra
+				let candidates = [
+					...new Map(perTerm.flat().map(p => [String(p.id), p])).values(),
+				].filter(p =>
+					// Lo que va después de "con" es un ingrediente: quien pide gel de aloe vera
+					// no pide la base de glicerina con aloe vera
+					normalizeText(p.name)
+						.split(/\scon\s/)[0]
+						.split(/\s+/)
+						.some(w => stems.some(s => w.startsWith(s))),
+				);
+				// Ninguna palabra está en el catálogo: puede llamarlo por otro nombre
+				if (candidates.length === 0) {
+					candidates = await ProductModel.findAll({
+						attributes: ['id', 'name', 'description'],
+						where: { name: { [Op.notILike]: 'flete' } },
+						include: [variantInclude],
+						order: [['name', 'ASC']],
+					});
+				}
+				const names = await this.openai.pickCatalogMatches(
+					aiSearchQuery ?? normalizedText,
+					candidates.map(p => p.name),
+				);
+				products = candidates.filter(p => names.includes(p.name));
+				console.log(
+					`[WhatsApp Agent] No exact match for "${baseText}": ${candidates.length} candidates, picked ${JSON.stringify(names)}`,
+				);
 			}
 
 			type StockItem = { id: string; quantity: number; price: string };
@@ -1595,6 +1656,18 @@ export class ProductSearchService {
 
 			scored.sort((a, b) => b.score - a.score);
 
+			if (scored.length === 0 && outOfStockNames.length === 0) {
+				return {
+					replyText:
+						'No me aparece con ese nombre. ¿Me cuenta un poco más de lo que busca?',
+					searchTerms,
+					productFound: false,
+					suggestionsShown: false,
+					products: [],
+					remainingProducts: [],
+				};
+			}
+
 			if (scored.length === 0) {
 				const outOfStockProductName =
 					outOfStockNames.length > 0 ? outOfStockNames[0] : undefined;
@@ -1700,6 +1773,7 @@ export class ProductSearchService {
 			// the top result is the clear match and the rest are spurious (e.g. searching
 			// "cera de arena" matching "Pigmento para cera arena"). Keep only the top.
 			if (
+				!picked &&
 				collapsed.length >= 2 &&
 				collapsed[0].relevanceScore >= 2 * collapsed[1].relevanceScore
 			) {
@@ -1722,7 +1796,7 @@ export class ProductSearchService {
 				const variantLines = s.variants
 					.map(
 						v =>
-							`   - ${v.name}: ${formatPrice(v.price, currency)} (${v.totalQty} disponibles)`,
+							`   - ${v.name}: ${formatPrice(v.price, currency)}`,
 					)
 					.join('\n');
 				return `${i + 1}. ${s.name}\n${variantLines}`;
@@ -1740,7 +1814,7 @@ export class ProductSearchService {
 				variants: s.variants,
 			}));
 
-			const replyText = `Claro 😊 le muestro lo que tenemos:\n\n${lines.join('\n\n')}`;
+			const replyText = `Esto es lo que tengo:\n\n${lines.join('\n')}\n\n¿Cuál le interesa?`;
 			return {
 				replyText,
 				searchTerms,
@@ -1748,6 +1822,7 @@ export class ProductSearchService {
 				suggestionsShown: false,
 				products: productList,
 				remainingProducts,
+				picked,
 			};
 		} catch (error) {
 			console.error('[WhatsApp Agent] Error searching products:', error);
@@ -1760,15 +1835,8 @@ export class ProductSearchService {
 				.catch(e =>
 					console.error('[WhatsApp Agent] Failed to save error log:', e),
 				);
-			return {
-				replyText:
-					'Algo salió mal de mi lado 😕 ¿Puede repetirme qué está buscando?',
-				searchTerms: [],
-				productFound: false,
-				suggestionsShown: false,
-				products: [],
-				remainingProducts: [],
-			};
+			// Sin búsqueda no se puede decir si hay o no hay: lo atiende un vendedor
+			throw new AiUnavailableError('search', error);
 		}
 	};
 

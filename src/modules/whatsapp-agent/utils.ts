@@ -51,6 +51,11 @@ export const SYNONYM_REPLACEMENTS: Record<string, string[]> = {
 	aroma: ['fragancia'],
 	// El cliente dice "castor" pero en BD el producto es "ricino"
 	castor: ['ricino'],
+	// "Pabilo" en BD solo está en el adhesivo y el centrador
+	pabilo: ['mecha'],
+	soja: ['soya'],
+	shea: ['karite'],
+	caolin: ['kaolin'],
 };
 
 export const SYNONYMS: Record<string, string[]> = {
@@ -247,6 +252,18 @@ export function isWithinOfficeHours(
 	return !!range && minutes >= range.open && minutes < range.close;
 }
 
+/** Si la tienda está cerrada por almuerzo, dentro de su horario. */
+export const isLunchBreak = (
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): boolean => {
+	const { lunch, timeZone } = OFFICE_HOURS[isoCode] ?? OFFICE_HOURS.CO;
+	if (!lunch || !isWithinOfficeHours(isoCode, date)) return false;
+	const now = toZonedTime(date, timeZone);
+	const minutes = now.getHours() * 60 + now.getMinutes();
+	return now.getDay() !== 6 && minutes >= lunch.open && minutes < lunch.close;
+};
+
 /** Rato tras el cierre en que el encargado suele seguir en la tienda. */
 export const isWithinClosingGrace = (
 	isoCode: LineIsoCode = 'CO',
@@ -284,13 +301,37 @@ export const truncateText = (text: string, max: number): string => {
  */
 export class AiUnavailableError extends Error {
 	constructor(
-		public stage: 'nlu' | 'reply',
+		public stage: 'nlu' | 'reply' | 'search',
 		public cause?: unknown,
 	) {
 		super(`AI unavailable at ${stage}`);
 		this.name = 'AiUnavailableError';
 	}
 }
+
+/**
+ * Qué día es hoy y qué festivos vienen en la semana, para que el modelo no conteste
+ * "¿abren mañana?" solo con el horario de siempre.
+ */
+export const calendarNote = (
+	isoCode: LineIsoCode = 'CO',
+	date: Date = new Date(),
+): string => {
+	const { timeZone, usesColombianHolidays } = OFFICE_HOURS[isoCode] ?? OFFICE_HOURS.CO;
+	const spoken = (d: Date): string => {
+		const local = toZonedTime(d, timeZone);
+		return `${WEEKDAY_NAMES[local.getDay()]} ${formatInTimeZone(d, timeZone, 'dd/MM/yyyy')}`;
+	};
+	const closed = usesColombianHolidays
+		? Array.from({ length: 8 }, (_, i) => new Date(date.getTime() + i * 86_400_000)).filter(d =>
+				isColombianHoliday(d),
+			)
+		: [];
+	return (
+		`Hoy es ${spoken(date)}.` +
+		(closed.length > 0 ? ` Festivos en que la tienda NO abre: ${closed.map(spoken).join(', ')}.` : '')
+	);
+};
 
 /** Para `.catch()` de una redacción sin respaldo con contexto. */
 export const throwAiUnavailable = (err: unknown): never => {

@@ -8,7 +8,7 @@ import {
 } from '../openai.service';
 import { PaymentLinkService } from '../payment-link.service';
 import { ProductSearchService } from './product-search.service';
-import { FlowsService } from './flows.service';
+import { FlowsService, type CheckoutKind } from './flows.service';
 import { CountryContext } from './country.service';
 import { WhatsAppLogService } from '../logging/log.service';
 import { QuoteService } from '../../quote/service';
@@ -21,6 +21,8 @@ import {
 	SYNONYM_REPLACEMENTS,
 	PRODUCT_FAMILY_WORDS,
 	normalizeRagQuery,
+	AiUnavailableError,
+	calendarNote,
 	throwAiUnavailable,
 	truncateText,
 	pickVariant,
@@ -37,6 +39,7 @@ import {
 	PendingPresentationChoice,
 	PresentationOption,
 	ProductChoice,
+	CollectionFlow,
 	UserSession,
 } from '../types';
 import { stripCallingCode, isFarewellOnly } from '../helpers/intent-detection';
@@ -74,6 +77,12 @@ import {
 	onlyNamesProduct,
 } from '../helpers/product-helpers';
 import { addToCart } from '../helpers/cart-helpers';
+import {
+	askPendingItems,
+	openOrderNames,
+	pendingFromResult,
+	type PendingItem,
+} from '../helpers/pending-items';
 import {
 	changeSentence,
 	confirmChangesText,
@@ -322,6 +331,14 @@ export type IntentContext = {
 	 *  llenan edit_cart y multi_product_add; lo usa quien arma un mensaje propio en
 	 *  vez de la respuesta del modelo (el pago rehecho tras cambiar el pedido). */
 	editIssues?: string[];
+	/** Algo de lo que pidió quedó por elegir o no se encontró: no se cotiza ni se cobra todavía */
+	hasUnresolved?: boolean;
+	/** Lo que falta por definir de lo que pidió, para decirlo después del QR nuevo */
+	pendingText?: string;
+	/** Contestó que no quiere nada de lo que faltaba por definir */
+	declinesPending?: boolean;
+	/** Cómo se armó lo que pidió ("van en 5 de 20 ml"): va también si sigue a cotizar o pagar */
+	orderNote?: string;
 	/** El cliente acaba de responder a "solo me quedan N, ¿se las incluyo?". */
 	answeredStockOffer?: boolean;
 	/** Intención secundaria detectada en el mismo mensaje (multi-intent). El handler primario puede usarla para enriquecer la respuesta. */
@@ -603,6 +620,18 @@ const isDuplicateMention = (
 	return said <= 1;
 };
 
+/** El mensaje para buscar cada producto: un salto de línea los separa igual que una coma. */
+const listText = (text: string): string =>
+	text.split(/\n+/).map(normalizeText).filter(Boolean).join(', ');
+
+/** Pidió agregar algo que no está en el catálogo o está agotado. */
+const isFailedAdd = (r: CartChangeResult): boolean =>
+	r.change.action === 'new' &&
+	!!r.change.product &&
+	(r.status === 'needs_search' ||
+		r.status === 'not_found' ||
+		(r.status === 'no_op' && r.availableStock !== undefined));
+
 /** Un cambio al pedido que no quedó como lo pidió, en datos para que lo redacte el modelo. */
 const changeIssue = (result: CartChangeResult): string[] => {
 	const ref = result.itemLabel ?? result.change.product ?? 'ese producto';
@@ -654,6 +683,57 @@ const describeCartDiff = (before: CartItem[], after: CartItem[]): string[] => {
 	return out;
 };
 
+/** Pasos en que Gema espera un dato o una confirmación para cotizar o cobrar. */
+const COLLECTING_STEPS = new Set([
+	'awaiting_out_of_stock_resolution',
+	'awaiting_customer_data',
+	'awaiting_address',
+	'awaiting_city_selection',
+	'awaiting_confirmation',
+]);
+
+/** Lo que pide después de cotizar y que habla de ese mismo pedido. */
+const USES_QUOTED_ORDER = new Set([
+	'edit_cart',
+	'multi_product_add',
+	'search_product',
+	'select_product',
+	'affirmation',
+	'show_cart',
+	'product_followup',
+	'request_quote',
+]);
+
+/** La intención, si es cotizar o pagar. */
+const checkoutGoal = (intent?: string): 'request_quote' | 'purchase_intent' | undefined =>
+	intent === 'request_quote' || intent === 'purchase_intent' ? intent : undefined;
+
+/** Contesta la última pregunta eligiendo algo más. */
+const ORDER_ANSWERS = new Set(['select_product', 'multi_product_add', 'edit_cart']);
+
+/** Su respuesta puede terminar ofreciendo un producto. */
+const ASKS_ABOUT_PRODUCT = new Set([
+	'search_product',
+	'show_more',
+	'product_followup',
+	'select_product',
+	'multi_product_add',
+	'edit_cart',
+	'objection',
+]);
+
+/** Con esto va a cotizar o a pagar: antes se aclara lo que falta de su lista. */
+const BEFORE_CHECKOUT = new Set([
+	'request_quote',
+	'purchase_intent',
+	'order_complete',
+	'data_given',
+]);
+
+/** "Los 100 ml de gel de aloe vera van en 5 de 20 ml." */
+const conversionNote = (c: { name: string; asked: string; units: number; size: string }): string =>
+	`Los ${c.asked} de ${spokenName(c.name)} van en ${c.units} de ${c.size}.`;
+
 export class IntentHandlerService {
 	constructor(
 		private openai: OpenAIService,
@@ -667,12 +747,393 @@ export class IntentHandlerService {
 	) {}
 
 	handle = async (intent: string, ctx: IntentContext): Promise<string> => {
+		const { session } = ctx;
+		const { openOrder, pendingChoiceQty, stockOfferSeq } = session;
+		session.awaitsOrderAnswer = false;
+		const reply = await this.handleTurn(intent, ctx);
+		// Las interceptan los flujos de datos y pago: hay que saber qué se le preguntó
+		session.awaitsOrderAnswer =
+			session.awaitsOrderAnswer ||
+			!!ctx.hasUnresolved ||
+			!!session.pendingPresentationChoice ||
+			(!!session.openOrder && session.openOrder !== openOrder) ||
+			(!!session.pendingChoiceQty && session.pendingChoiceQty !== pendingChoiceQty) ||
+			(session.pendingStockConfirmQty !== undefined && session.stockOfferSeq !== stockOfferSeq);
+		return reply;
+	};
+
+	private handleTurn = async (intent: string, ctx: IntentContext): Promise<string> => {
+		const { session } = ctx;
+		if (intent === 'which_pending') {
+			ctx.hasUnresolved = true;
+			return '¿Cuáles le incluyo? Me puede decir los números.';
+		}
+		// "Sí" a "¿se lo incluyo?" con una sola opción por producto: son las que se ofrecieron
+		const offeredIds = session.pendingChoiceQty?.isOneEach
+			? session.pendingChoiceQty.variantIds
+			: [];
+		const isStillShown =
+			offeredIds.length > 0 &&
+			offeredIds.join() ===
+				(session.lastProductList ?? []).map(p => p.variants[0]?.variantId).join();
+		if (intent === 'affirmation' && isStillShown) {
+			intent = 'select_product';
+			ctx.aiSelectionIndexes = offeredIds.map((_, i) => i + 1);
+		}
+		// "Agrégueme 2" con varios productos a la vista: el NLU elegía uno al azar
+		const bareCount = this.countWithoutProduct(intent, ctx);
+		if (bareCount) {
+			session.pendingChoiceQty = {
+				quantity: bareCount,
+				variantIds: session.lastProductList!.flatMap(p => p.variants.map(v => v.variantId)),
+			};
+			ctx.hasUnresolved = true;
+			return `Claro, ¿de cuál le incluyo ${bareCount}?`;
+		}
+		if (ctx.declinesPending || (intent === 'order_complete' && !session.cart?.length)) {
+			session.openOrder = undefined;
+			session.pendingChoiceQty = null;
+		}
+		const kind: CheckoutKind = session.pendingQuoteFlow ? 'quote' : 'purchase';
+		const flow = session.pendingQuoteFlow ?? session.pendingPurchaseFlow;
+		const step = flow?.step;
+		const cartBefore = this.cartSignature(session.cart);
+		const choiceBefore = session.pendingChoiceQty;
+		const offerBefore = session.stockOfferSeq;
+		const open = session.openOrder;
+		if (open && BEFORE_CHECKOUT.has(intent)) {
+			const asked = askPendingItems(
+				session,
+				open.items,
+				session.lastCountryInfo?.currency ?? ctx.countryInfo?.currency ?? 'COP',
+				false,
+				'',
+				// Sin nada en el pedido no hay con qué seguir: se le vuelve a preguntar
+				!!session.cart?.length,
+			);
+			ctx.hasUnresolved = true;
+			if (ctx.aiPaymentMethod) {
+				session.givenData = { ...session.givenData, paymentMethod: ctx.aiPaymentMethod };
+			}
+			session.checkoutAfterAnswer =
+				intent === 'request_quote' ? 'request_quote' : 'purchase_intent';
+			await saveSession(ctx.botPhoneNumberId, ctx.phoneNumber, session);
+			return intent === 'data_given' ? `Gracias, ya tengo sus datos.\n\n${asked}` : asked;
+		}
+		// Mandó otro dato sin contestar por la lista: todavía no se cobra, le faltan productos
+		if (session.checkoutAfterAnswer && intent === 'data_given') {
+			ctx.hasUnresolved = true;
+			return 'Gracias. Solo me falta saber si le incluyo algo de la lista o seguimos sin eso.';
+		}
+		const resume = session.checkoutAfterAnswer;
+		session.checkoutAfterAnswer = undefined;
+		if (resume && session.cart?.length) {
+			// "Sin eso" llega como quitar algo que no está en el pedido
+			const cartLabels = session.cart.map(cartItemLabel);
+			const wantsNoneOfIt =
+				intent === 'order_complete' ||
+				(intent === 'edit_cart' &&
+					!!ctx.aiChanges?.length &&
+					ctx.aiChanges.every(
+						c =>
+							c.action === 'remove' &&
+							!cartLabels.some(l => allHintWordsMatch(c.product ?? '', l)),
+					));
+			if (wantsNoneOfIt) {
+				intent = resume;
+				ctx.aiChanges = undefined;
+				ctx.aiProductList = undefined;
+			}
+		}
+		let reply: string;
 		try {
-			return await this.handleIntent(intent, ctx);
+			reply = await this.withQuotedOrder(intent, ctx, () =>
+				this.handleIntent(intent, ctx),
+			);
 		} finally {
 			// Solo vale para el mensaje que sigue a la pregunta
-			ctx.session.presentationAsked = undefined;
+			session.presentationAsked = undefined;
 		}
+
+		if (open && session.openOrder === open) {
+			reply = this.remindOpenOrder(
+				ctx,
+				open,
+				intent,
+				reply,
+				this.cartSignature(session.cart) !== cartBefore,
+			);
+		}
+
+		// Preguntó otra cosa o todavía falta algo: al aclararlo se sigue con lo que iba a hacer
+		if (
+			resume &&
+			!session.checkoutAfterAnswer &&
+			(ctx.hasUnresolved ||
+				session.openOrder ||
+				['general_question', 'smalltalk', 'search_product', 'affirmation'].includes(intent))
+		) {
+			session.checkoutAfterAnswer = resume;
+		}
+
+		// Eligió algo más de lo que faltaba: sigue con la cotización o el pago que pidió
+		if (
+			resume &&
+			ORDER_ANSWERS.has(intent) &&
+			session.cart?.length &&
+			this.cartSignature(session.cart) !== cartBefore &&
+			!ctx.hasUnresolved &&
+			!session.openOrder &&
+			!session.pendingQuoteFlow &&
+			!session.pendingPurchaseFlow
+		) {
+			const next = await this.startCheckout(
+				ctx,
+				resume === 'request_quote' ? 'quote' : 'purchase',
+				session.cart,
+			);
+			return `${reply.split('\n\n')[0]}\n\n${next}`;
+		}
+
+		// Lo que cambió mientras daba sus datos también se cobra, y lo que falta por
+		// preguntarle no se olvida porque haya hablado de otra cosa.
+		const isOpen =
+			!!flow &&
+			(session.pendingQuoteFlow === flow || session.pendingPurchaseFlow === flow) &&
+			flow.step === step;
+		// "Tengo la de mango a $9.500, ¿le interesa?": el "sí" es a eso, no al pago
+		if (
+			isOpen &&
+			this.cartSignature(session.cart) === cartBefore &&
+			ASKS_ABOUT_PRODUCT.has(intent) &&
+			reply.includes('?')
+		) {
+			ctx.hasUnresolved = true;
+		}
+		if (!isOpen || !COLLECTING_STEPS.has(flow.step)) return reply;
+		const cart = session.cart ?? [];
+		const changed = this.cartSignature(cart) !== cartBefore;
+		const purchase = session.pendingPurchaseFlow;
+		if (changed && cart.length === 0) {
+			session.pendingQuoteFlow = null;
+			session.pendingPurchaseFlow = null;
+			return reply;
+		}
+		if (changed && purchase) {
+			purchase.items = cart.map(i => ({ ...i }));
+			purchase.total = undefined;
+		}
+		// Lo agotado se vuelve a revisar con el pedido nuevo cuando quiera pagar
+		if (flow.step === 'awaiting_out_of_stock_resolution') {
+			if (changed) session.pendingPurchaseFlow = null;
+			return reply;
+		}
+		const asksSomethingElse =
+			ctx.hasUnresolved ||
+			(!!session.pendingChoiceQty && session.pendingChoiceQty !== choiceBefore) ||
+			!!session.pendingPresentationChoice ||
+			session.stockOfferSeq !== offerBefore ||
+			intent === 'human_handoff';
+		if (!reply || asksSomethingElse) return reply;
+		const collecting = flow as CollectionFlow;
+		const currency =
+			session.lastCountryInfo?.currency ?? ctx.countryInfo?.currency ?? 'COP';
+		if (changed) {
+			// El resumen que sigue ya trae el pedido y el total
+			const said = stripClosingQuestion(
+				reply
+					.split('\n\n')
+					.filter(p => !/^- \d+x /m.test(p) && !/^Total/.test(p))
+					.join('\n\n'),
+			);
+			return collecting.step === 'awaiting_confirmation'
+				? `${said}\n\n${this.flowsService.confirmationText(collecting, kind, cart, currency, 'updated')}`
+				: `${stripClosingQuestion(reply)}\n\n${this.flowsService.pendingQuestion(collecting, kind)}`;
+		}
+		const answersOnly = intent === 'general_question' || intent === 'smalltalk';
+		if (!answersOnly && reply.includes('?')) return reply;
+		return `${stripClosingQuestion(reply)}\n\n${this.flowsService.pendingQuestion(collecting, kind)}`;
+	};
+
+	/** La cantidad, si solo dijo cuántas quiere y hay varios productos entre los que escoger. */
+	private countWithoutProduct = (intent: string, ctx: IntentContext): number | undefined => {
+		const { session, normalizedText } = ctx;
+		if (intent !== 'multi_product_add' && intent !== 'edit_cart') return undefined;
+		if ((session.lastProductList?.length ?? 0) < 2 || session.selectedProduct) return undefined;
+		const words = normalizedText.trim().split(/[^a-z0-9ñ]+/).filter(Boolean);
+		const count = words.filter(w => /^\d{1,3}$/.test(w));
+		if (count.length !== 1) return undefined;
+		// "Agrégueme 2", "2 por favor", "deme 2 más": no dice de qué
+		const rest = words.filter(w => w !== count[0] && !['por', 'favor', 'porfa', 'mas'].includes(w));
+		return rest.length <= 1 && !/^(?:la|el|opcion|numero|cada)$/.test(rest[0] ?? '')
+			? Number(count[0])
+			: undefined;
+	};
+
+	/**
+	 * Al cotizar el carrito queda vacío. Si después pide algo más, se suma a lo cotizado:
+	 * antes se cobraba la cotización vieja y lo nuevo no se despachaba.
+	 */
+	private withQuotedOrder = async (
+		intent: string,
+		{ session }: IntentContext,
+		run: () => Promise<string>,
+	): Promise<string> => {
+		const quoted = session.lastQuoteId ? session.quotedCart : undefined;
+		if (
+			!quoted?.length ||
+			session.cart?.length ||
+			session.pendingPurchaseFlow?.step === 'awaiting_receipt' ||
+			!USES_QUOTED_ORDER.has(intent)
+		) {
+			return run();
+		}
+		session.cart = quoted.map(i => ({ ...i }));
+		let reply: string;
+		try {
+			reply = await run();
+		} catch (err) {
+			session.cart = [];
+			throw err;
+		}
+		if (this.cartSignature(session.cart) === this.cartSignature(quoted)) {
+			if (!session.pendingQuoteFlow) session.cart = [];
+			return reply;
+		}
+		session.lastQuoteId = undefined;
+		session.lastQuoteSerial = undefined;
+		session.quotedCart = undefined;
+		if (session.pendingPurchaseFlow?.step === 'awaiting_quote_confirmation') {
+			session.pendingPurchaseFlow = null;
+		}
+		return reply;
+	};
+
+	/**
+	 * Preguntó por otra cosa sin contestar la lista ("¿y glicerina transparente?"): se le
+	 * recuerda lo que falta. Si contestó eligiendo, lo que no eligió es que no lo quiere.
+	 */
+	private remindOpenOrder = (
+		ctx: IntentContext,
+		open: NonNullable<UserSession['openOrder']>,
+		intent: string,
+		reply: string,
+		hasChanged: boolean,
+	): string => {
+		const { session } = ctx;
+		if (intent === 'cancel_order' || intent === 'farewell') {
+			session.openOrder = undefined;
+			return reply;
+		}
+		if (!hasChanged) {
+			if (intent !== 'search_product' || !reply) return reply;
+			// Lo que acaba de preguntar también queda por definir
+			const shown = session.lastProductList ?? [];
+			const choice = this.productSearchService.buildProductChoice(
+				ctx.aiSearchQuery ?? ctx.text,
+				ctx.aiQuantity ?? 1,
+				shown,
+			);
+			const known = new Set(
+				open.items.flatMap(i =>
+					i.kind === 'choice' ? i.options.map(o => o.variants[0].variantId) : [],
+				),
+			);
+			const isNew = choice.options.some(o => !known.has(o.variants[0].variantId));
+			session.openOrder = {
+				items: isNew
+					? [...open.items, ...pendingFromResult({ productChoice: choice })]
+					: open.items,
+				isSidetracked: true,
+			};
+			if (open.isSidetracked) return reply;
+			return `${reply}\n\nDe su lista también falta saber si le incluyo ${openOrderNames(open.items)}.`;
+		}
+		const inCart = new Set((session.cart ?? []).map(i => i.productVariantId));
+		const left = open.isSidetracked
+			? open.items.filter(
+					i =>
+						i.kind === 'choice' &&
+						!i.options.some(o => inCart.has(o.variants[0].variantId)),
+				)
+			: [];
+		session.openOrder = left.length > 0 ? { items: left, isSidetracked: false } : undefined;
+		return left.length > 0
+			? `${stripClosingQuestion(reply)}\n\nDe su lista, ¿le incluyo también ${openOrderNames(left)}?`
+			: reply;
+	};
+
+	/** Abre la cotización o el pago con lo que hay en el pedido. */
+	private startCheckout = (
+		ctx: IntentContext,
+		kind: CheckoutKind,
+		items: CartItem[],
+	): Promise<string> => {
+		const { session, countryInfo } = ctx;
+		if (ctx.aiPaymentMethod) {
+			session.givenData = { ...session.givenData, paymentMethod: ctx.aiPaymentMethod };
+		}
+		// Lo que quedó de una lista anterior ya no se pregunta: el próximo "sí" es a los datos
+		session.pendingChoiceQty = null;
+		return this.flowsService.startCheckout(
+			session,
+			ctx.phoneNumber,
+			kind,
+			session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO',
+			session.lastCountryInfo?.currency ?? countryInfo?.currency ?? 'COP',
+			items,
+		);
+	};
+
+	/**
+	 * Cuenta todo lo que pasó con un pedido de varios productos: lo que entró, lo que
+	 * falta por elegir, lo agotado y lo que no está en el catálogo.
+	 */
+	private reportOrder = async (
+		ctx: IntentContext,
+		input: {
+			before: CartItem[];
+			pending: PendingItem[];
+			/** Frases sueltas sobre lo que quedó igual o cómo se armó */
+			notes?: string[];
+			fixed?: ReadonlySet<string>;
+			currency: string;
+			/** Pidió cotizar o pagar en el mismo mensaje: se sigue con eso cuando conteste */
+			goal?: 'request_quote' | 'purchase_intent';
+		},
+	): Promise<string> => {
+		const { session } = ctx;
+		const { before, pending, notes = [], currency } = input;
+		const cart = session.cart ?? [];
+		const recent = lastReplyOf(session);
+		const changes = orderChanges(before, cart, input.fixed);
+		ctx.hasUnresolved = pending.length > 0 || notes.length > 0;
+		// Una sola pregunta por mensaje: el nombre y la ciudad quedan para después
+		if (ctx.awaitingNameAndCity) session.askedNameAndCity = false;
+		session.pendingStockConfirmQty = undefined;
+		session.pendingStockInCart = undefined;
+		const asked = askPendingItems(
+			session,
+			pending,
+			currency,
+			changes.length > 0,
+			session.pendingPurchaseFlow?.step === 'awaiting_receipt'
+				? ''
+				: cart.length === 0
+				? '¿Le ayudo con otra cosa?'
+				: input.goal && pending.length > 0
+					? '¿Seguimos sin eso?'
+					: orderClosing(recent),
+		);
+		if (input.goal && (cart.length > 0 || session.openOrder)) {
+			session.checkoutAfterAnswer = input.goal;
+		}
+		await saveSession(ctx.botPhoneNumberId, ctx.phoneNumber, session);
+		const below = [notes.join(' '), asked].filter(Boolean);
+		ctx.pendingText = below.join('\n\n');
+		return changes.length > 0
+			? confirmChangesText({ changes, cart, currency, recent, below })
+			: below.join('\n\n');
 	};
 
 	private handleIntent = async (
@@ -717,7 +1178,7 @@ export class IntentHandlerService {
 	 */
 	private askMissingProduct = async (
 		intent: string,
-		{ session, text, normalizedText, countryInfo, answersMissingProduct }: IntentContext,
+		{ session, text, normalizedText, countryInfo, answersMissingProduct, aiSearchQuery }: IntentContext,
 	): Promise<string | null> => {
 		const hasProductInContext =
 			!!session.lastProductList?.length ||
@@ -733,6 +1194,14 @@ export class IntentHandlerService {
 			answersMissingProduct ||
 			!MAY_LACK_PRODUCT.has(intent)
 		) {
+			return null;
+		}
+
+		// "Fragancia de tiburón" sí dice cuál, aunque no exista
+		const asked = normalizeText(aiSearchQuery ?? '').split(/\s+/);
+		const isKind = (w: string) =>
+			PRODUCT_FAMILY_WORDS.has(w) || PRODUCT_FAMILY_WORDS.has(stemTerm(w));
+		if (asked.some(isKind) && asked.some(w => w.length > 3 && !isKind(w) && !/\d/.test(w))) {
 			return null;
 		}
 
@@ -903,7 +1372,9 @@ export class IntentHandlerService {
 			ctx.session.frustrationCount = 0;
 		}
 
-		if (intent === 'resumption') {
+		if (intent === 'data_given') {
+			return this.handleDataGiven(ctx);
+		} else if (intent === 'resumption') {
 			return this.handleIntentResumption(ctx);
 		} else if (intent === 'select_product') {
 			// Aceptó "solo me quedan 4, ¿se las incluyo?": que no lo repita al confirmar
@@ -954,8 +1425,18 @@ export class IntentHandlerService {
 				(ctx.session.cart?.length ?? 0) > 0 &&
 				!ctx.session.pendingQuoteFlow &&
 				!ctx.session.pendingPurchaseFlow &&
-				!ctx.session.pendingPresentationChoice;
+				!ctx.session.pendingPresentationChoice &&
+				!ctx.session.pendingChoiceQty &&
+				ctx.session.pendingStockConfirmQty === undefined &&
+				!ctx.hasUnresolved;
 			const next = ctx.secondaryIntent;
+			// "Para pagar con tarjeta": se recuerda aunque primero falte aclarar algo
+			if (next?.paymentMethod) {
+				ctx.session.givenData = {
+					...ctx.session.givenData,
+					paymentMethod: next.paymentMethod,
+				};
+			}
 			if (canContinue && next?.intent === 'request_quote') {
 				return this.handleIntentRequestQuote({
 					...ctx,
@@ -964,12 +1445,13 @@ export class IntentHandlerService {
 				});
 			}
 			if (canContinue && next?.intent === 'purchase_intent') {
-				return this.handleIntentPurchaseIntent({
+				const payReply = await this.handleIntentPurchaseIntent({
 					...ctx,
 					aiProductList: undefined,
 					aiSearchQuery: undefined,
 					aiPaymentMethod: next.paymentMethod,
 				});
+				return ctx.orderNote && payReply ? `${ctx.orderNote}\n\n${payReply}` : payReply;
 			}
 			return editReply;
 		} else if (intent === 'show_cart') {
@@ -1035,6 +1517,15 @@ export class IntentHandlerService {
 				})
 				.catch(throwAiUnavailable);
 		}
+	};
+
+	/** Dio los datos para el pedido antes de que se los pidieran: se sigue desde donde iba. */
+	private handleDataGiven = async (ctx: IntentContext): Promise<string> => {
+		const { session } = ctx;
+		if (session.cart?.length) return this.handleIntentPurchaseIntent(ctx);
+		return session.lastProductList?.length
+			? 'Gracias, ya tengo sus datos. ¿Cuál de las opciones le incluyo?'
+			: 'Gracias, ya tengo sus datos. ¿Qué productos va a llevar?';
 	};
 
 	private handleIntentResumption = async (
@@ -1145,6 +1636,29 @@ export class IntentHandlerService {
 			const requestedMeasureInSelection =
 				detectRequestedMeasure(normalizedText);
 
+			// Eligió un producto que viene en varias presentaciones sin decir cuál: antes
+			// se tomaba la de más existencias
+			const unclear =
+				requestedMeasureInSelection === null
+					? selectedItems.filter(
+							(item, i) =>
+								!resolveVariant(item, i === 0 ? aiVariantHint : undefined, normalizedText, true) &&
+								item.variants.filter(v => v.totalQty > 0).length > 1,
+						)
+					: [];
+			if (unclear.length === 1 && selectedItems.length === 1) {
+				return this.askProductChoice(
+					session,
+					ctx,
+					this.productSearchService.buildProductChoice(
+						unclear[0].name,
+						aiQuantity ?? 1,
+						unclear,
+					),
+					currency,
+				);
+			}
+
 			// Cross-list weight resolution: when a weight is requested and a single product
 			// is selected, search all related products in the list for the optimal variant.
 			// Example: "dame 4 kilos de la white" → prefer WHITE KILO x4 over WHITE 10 KILOS x1.
@@ -1244,9 +1758,23 @@ export class IntentHandlerService {
 			let primaryRequestedQty: number | undefined;
 			let primaryCappedQty: number | undefined;
 			const addedEntries: AddedEntry[] = [];
+			const cartBefore = (session.cart ?? []).map(i => ({ ...i }));
+			const pending: PendingItem[] = [];
 
 			for (let i = 0; i < selectedItems.length; i++) {
 				const item = selectedItems[i];
+				if (unclear.includes(item)) {
+					pending.push(
+						...pendingFromResult({
+							productChoice: this.productSearchService.buildProductChoice(
+								item.name,
+								aiQuantities?.[i] ?? aiQuantity ?? 1,
+								[item],
+							),
+						}),
+					);
+					continue;
+				}
 				const itemVariantHint = i === 0 ? aiVariantHint : undefined;
 				const itemVariant =
 					i === 0
@@ -1282,6 +1810,18 @@ export class IntentHandlerService {
 					cappedQty !== undefined &&
 					cappedQty < itemQty;
 
+				if (stockExceededForItem && itemVariant && selectedItems.length > 1) {
+					pending.push(
+						...pendingFromResult({
+							stockShortage: {
+								product: item,
+								variant: itemVariant,
+								requested: itemQty,
+								available: cappedQty,
+							},
+						}),
+					);
+				}
 				if (i === 0) {
 					primaryCappedQty = cappedQty;
 					primaryItemQty = stockExceededForItem ? undefined : cappedQty;
@@ -1305,6 +1845,9 @@ export class IntentHandlerService {
 			}
 
 			await saveSession(ctx.botPhoneNumberId, phoneNumber, session);
+			if (pending.length > 0) {
+				return this.reportOrder(ctx, { before: cartBefore, pending, currency });
+			}
 
 			// Todo lo elegido entró: se confirma con el pedido completo, como al agregar
 			// directo. Antes era una frase aparte ("van 1 unidad… cada una")
@@ -1432,6 +1975,24 @@ export class IntentHandlerService {
 				{ list: previousList, searchQuery: previousSearchQuery },
 			);
 			if (presentationReply !== null) return presentationReply;
+		}
+
+		// Se parecen a lo que pidió, pero ninguno tiene ese nombre: se le pregunta
+		if (
+			result.picked &&
+			(aiQuantity !== undefined || requestedMeasureForAutoAdd !== null || ctx.askedToAdd)
+		) {
+			return this.askProductChoice(
+				session,
+				ctx,
+				this.productSearchService.buildProductChoice(
+					aiSearchQuery ?? text,
+					aiQuantity ?? 1,
+					result.products,
+					requestedMeasureForAutoAdd,
+				),
+				currency,
+			);
 		}
 
 		if (
@@ -1673,7 +2234,7 @@ export class IntentHandlerService {
 					`[WhatsApp Agent] Auto-added to cart from search (single variant): ${product.name} – ${variant.name} x${cappedUnits}`,
 				);
 			} else if (aiVariantHint && aiQuantity !== undefined) {
-				const resolved = resolveVariant(product, aiVariantHint, normalizedText);
+				const resolved = resolveVariant(product, aiVariantHint, normalizedText, true);
 				if (resolved) {
 					const cappedUnits = Math.min(aiQuantity, resolved.totalQty);
 					const stockExceeded = cappedUnits < aiQuantity;
@@ -1767,7 +2328,10 @@ export class IntentHandlerService {
 						...firstTurnGreetingCtx,
 						...secondaryCtx,
 					})
-					.catch(() => result.replyText);
+					.catch(
+						() =>
+							`De ${spokenName(autoAddedProduct.name)} solo me quedan ${autoAddedQty}. ¿Se lo incluyo?`,
+					);
 			} else if (autoAddedVariant && this.confirmsByCode(ctx, secondaryCtx)) {
 				replyText = await this.confirmAddedToCart(
 					ctx,
@@ -1797,7 +2361,17 @@ export class IntentHandlerService {
 						...firstTurnGreetingCtx,
 						...secondaryCtx,
 					})
-					.catch(() => result.replyText);
+					.catch(() =>
+						// Ya entró al pedido: la lista de productos no lo diría
+						autoAddedVariant
+							? this.confirmAddedToCart(
+									ctx,
+									[{ product: autoAddedProduct, variant: autoAddedVariant, quantity: autoAddedQty }],
+									currency,
+									secondaryCtx,
+								)
+							: result.replyText,
+					);
 			}
 		} else {
 			// No se encontró el producto y tampoco hay sugerencias que ofrecer: dejar que el
@@ -2589,6 +3163,9 @@ export class IntentHandlerService {
 				// mezcle varias FAQ distintas. Las datasheets mantienen el top-K.
 				const contextResults = isFaqResult ? [ragResults[0]] : ragResults;
 				ragContext = this.ragDocService.formatContext(contextResults);
+				if (isFaqResult && /horario/i.test(ragContext)) {
+					ragContext += `\n\n${calendarNote(countryInfo?.isoCode === 'EC' ? 'EC' : 'CO')}`;
+				}
 				ragType = ragResults[0].type as 'faq' | 'datasheet';
 				// Detectar si es la primera vez que el bot usa esta ficha en la conversación
 				ragBaseTitle =
@@ -2722,6 +3299,19 @@ export class IntentHandlerService {
 				conversationHistory: session.conversationHistory,
 			})
 			.catch(throwAiUnavailable);
+
+		// La dirección va siempre completa: el modelo la resumía en "Barranquilla"
+		const address = /^Dirección: (.+)$/m.exec(ragContext ?? '')?.[1];
+		const compact = (s: string) => normalizeText(s).replace(/[^a-z0-9]/g, '');
+		if (
+			ctx.aiFaqTopic === 'store_location' &&
+			address &&
+			!compact(reply).includes(compact(address.split(',').slice(0, 2).join(''))) &&
+			// "¿Hacen envíos a Cartagena?" también llega con este tema y no pide la dirección
+			/ubicad|encuentra|estamos en|sede|tienda fisica|direccion/.test(normalizeText(reply))
+		) {
+			return `${stripClosingQuestion(reply)}\n\nLa dirección es ${address}`;
+		}
 
 		// Sin FAQ ni ficha, Gema respondió con conocimiento general o se disculpó.
 		// Se registra para que el panel y el informe muestren lo que la base de
@@ -2941,6 +3531,9 @@ export class IntentHandlerService {
 		session.pendingStockInCart = undefined;
 		session.lastQuoteId = undefined;
 		session.lastQuoteSerial = undefined;
+		session.quotedCart = undefined;
+		session.openOrder = undefined;
+		session.checkoutAfterAnswer = undefined;
 		return this.openai
 			.writeOrderChangeReply({
 				userMessage: ctx.text,
@@ -3023,7 +3616,9 @@ export class IntentHandlerService {
 			// Quitó todo: no hay nada que pagar. Se cierra el pago y se le dice.
 			if (!session.cart?.length) return this.cancelOrder(ctx, cartBefore);
 
-			return this.resendPayment(ctx, cartBefore);
+			// El QR va con lo que sí cambió; lo que falta por definir se pregunta debajo
+			const payment = await this.resendPayment(ctx, cartBefore);
+			return [payment, ctx.pendingText].filter(Boolean).join('\n\n');
 		}
 
 		if (
@@ -3392,6 +3987,7 @@ export class IntentHandlerService {
 					),
 				);
 			} catch (err) {
+				if (err instanceof AiUnavailableError) throw err;
 				console.error('[WhatsApp Agent] Error applying cart change:', err);
 				results.push({
 					change,
@@ -3439,10 +4035,44 @@ export class IntentHandlerService {
 					);
 				}
 			} catch (err) {
+				if (err instanceof AiUnavailableError) throw err;
 				console.error('[WhatsApp Agent] Error recovering cart change:', err);
 				result.status = 'no_op';
 				result.note = 'error interno al aplicar el cambio';
 			}
+		}
+
+		// Más de una cosa sin resolver: se le cuentan todas. Preguntando solo por la
+		// primera, las demás se perdían sin que el cliente lo supiera.
+		const unresolved = results.flatMap(r => {
+			if (r.change.action !== 'new' || !isFailedAdd(r)) return pendingFromResult(r);
+			if (this.isSpuriousFailure(r, results, ctx)) return [];
+			const name = r.change.product!;
+			return r.status === 'no_op'
+				? [{ kind: 'soldOut' as const, name: spokenName(name) }]
+				: [{ kind: 'notFound' as const, hint: name }];
+		});
+		// Con uno solo sin resolver también: si algo más sí entró, se dice qué, y lo que
+		// falta queda pendiente para no cobrar sin eso.
+		if (unresolved.length > 1 || (unresolved.length === 1 && results.some(r => r.status === 'applied'))) {
+			return this.reportOrder(ctx, {
+				before: orderBefore,
+				pending: unresolved,
+				notes: results.flatMap(r => {
+					const name = spokenName(r.itemLabel ?? r.change.product ?? '');
+					if (r.noMoreStock) {
+						return [noMoreOf(session, r.itemLabel ?? name, r.oldQuantity ?? 0)];
+					}
+					if (r.status === 'not_found') return [`En su pedido no va ${name}.`];
+					const isSilent =
+						r.status !== 'no_op' ||
+						isFailedAdd(r) ||
+						pendingFromResult(r).length > 0 ||
+						/sin cambios/.test(r.note ?? '');
+					return isSilent ? [] : [`${capitalized(name)} quedó como estaba.`];
+				}),
+				currency,
+			});
 		}
 
 		// Pidió MÁS de lo disponible: NO se agregó; informar y preguntar si quiere lo que
@@ -3639,34 +4269,7 @@ export class IntentHandlerService {
 		// duplicado espurio del NLU. Se descarta esa nota para no decir a la vez "agregué X"
 		// y "no encontré X".
 		const reconciledResults = results.filter(r => {
-			const failedNew =
-				r.change.action === 'new' &&
-				r.change.product &&
-				(r.status === 'needs_search' ||
-					r.status === 'not_found' ||
-					(r.status === 'no_op' && r.availableStock !== undefined));
-			if (!failedNew) return true;
-			// Match LAXO: "cortador metalico" (con calificativo) vs el ítem real "Cortador
-			// Ondulado Acero Inoxidable" comparten la palabra clave "cortador". Basta con que
-			// coincidan las palabras principales (score ≥ 0.5) para considerarlo el mismo y no
-			// contradecir el resumen con un "no lo encontré".
-			const inCart = (session.cart ?? []).some(
-				i => scoreNameMatch(r.change.product!, cartItemLabel(i)) >= 0.5,
-			);
-			const others = results
-				.filter(o => o !== r)
-				.map(o => o.itemLabel ?? o.change.product ?? '');
-			// "Una de unicornio" comparte "cera" con otra, pero es otro producto: callarlo dejaba
-			// al cliente creyendo que se le entendió
-			const namesOther = unsaidNameWords(
-				r.change.product!,
-				normalizeText([...others, ...(session.cart ?? []).map(cartItemLabel)].join(' ')).split(/\s+/),
-			).some(w => ctx.normalizedText.split(/[^a-z0-9]+/).some(s => s.length > 2 && fuzzyWordMatch(s, w)));
-			if (
-				inCart &&
-				!namesOther &&
-				isDuplicateMention(ctx.normalizedText, r.change.product!, others)
-			) {
+			if (this.isSpuriousFailure(r, results, ctx)) {
 				console.log(
 					`[WhatsApp Agent] edit_cart: dropping spurious "not found" for "${r.change.product}" (matching item already in cart)`,
 				);
@@ -3715,7 +4318,6 @@ export class IntentHandlerService {
 						: `déjeme ${spokenAmountOf(r.itemLabel ?? r.change.product ?? '', r.newQuantity ?? 1)}`;
 			})
 			.join(' y ');
-		const quoteStep = session.pendingQuoteFlow?.step;
 		// "Que sean 5" fija un total; lo demás suma a lo que ya llevaba. "Sí, pero solo 5" a
 		// "me quedan 7 más" también suma, aunque el NLU dé el total
 		const fixedTotals = new Set(
@@ -3746,7 +4348,7 @@ export class IntentHandlerService {
 						.map(r => this.describeCartChangeResult(r)),
 					session,
 					currency,
-					asksBelow: hasBelow || quoteStep === 'awaiting_cart_confirmation',
+					asksBelow: hasBelow,
 				})
 			: await this.openai
 			.generateReply({
@@ -3786,56 +4388,44 @@ export class IntentHandlerService {
 						? await this.askOpenQuestion(ctx, openQuestion, currency)
 						: stockQuestion
 							? stockQuestionText(stockQuestion)
-							: quoteStep === 'awaiting_cart_confirmation'
-								? ''
-								: orderClosing(lastReplyOf(session)),
+							: orderClosing(lastReplyOf(session)),
 				]
 					.filter(Boolean)
 					.join('\n\n')
 			: changesReply;
 		if (openQuestion || stockQuestion) {
-			// La compra sigue abierta: que no se quede con el pedido de antes del cambio
-			if (session.pendingPurchaseFlow?.step === 'awaiting_confirmation') {
-				session.pendingPurchaseFlow.items = session.cart ?? [];
-				session.pendingPurchaseFlow.total = undefined;
-			}
 			return editReply;
 		}
 
-		if (session.pendingQuoteFlow?.step === 'awaiting_cart_confirmation') {
-			return editReply + '\n\n¿Quiere que le genere la cotización?';
-		}
-		// Sin cambios no se repiten los datos: se le dice qué no se pudo y sigue pendiente
-		if (byCode && changesMade.length === 0) return editReply;
-		if (session.pendingQuoteFlow?.step === 'awaiting_confirmation') {
-			return this.openai
-				.generateReply({
-					userMessage: text,
-					intent: 'awaiting_confirmation',
-					cart: session.cart,
-					currency,
-					editOutcomeNotes: allNotes,
-					quoteFlowData: session.pendingQuoteFlow.collectedData,
-				})
-				.catch(() => editReply);
-		}
-		if (session.pendingPurchaseFlow?.step === 'awaiting_confirmation') {
-			session.pendingPurchaseFlow.items = session.cart ?? [];
-			// El total queda obsoleto tras editar el carrito (p. ej. compra desde
-			// cotización); al limpiarlo, el flujo lo recalcula desde los ítems.
-			session.pendingPurchaseFlow.total = undefined;
-			return this.openai
-				.generateReply({
-					userMessage: text,
-					intent: 'awaiting_purchase_confirmation',
-					cart: session.cart,
-					currency,
-					editOutcomeNotes: allNotes,
-					purchaseFlowData: session.pendingPurchaseFlow.collectedData,
-				})
-				.catch(() => editReply);
-		}
 		return editReply;
+	};
+
+	/** El NLU sacó dos cambios de una mención y este sobra: el producto ya está en el pedido. */
+	private isSpuriousFailure = (
+		r: CartChangeResult,
+		results: CartChangeResult[],
+		{ session, normalizedText }: IntentContext,
+	): boolean => {
+		if (!isFailedAdd(r)) return false;
+		const product = r.change.product!;
+		const cart = session.cart ?? [];
+		// Match LAXO: "cortador metalico" vs "Cortador Ondulado Acero Inoxidable". Basta con
+		// que coincidan las palabras principales para no contradecir el resumen
+		const inCart = cart.some(i => scoreNameMatch(product, cartItemLabel(i)) >= 0.5);
+		const others = results
+			.filter(o => o !== r)
+			.map(o => o.itemLabel ?? o.change.product ?? '');
+		// "Una de unicornio" comparte "cera" con otra, pero es otro producto: callarlo dejaba
+		// al cliente creyendo que se le entendió
+		const namesOther = unsaidNameWords(
+			product,
+			normalizeText([...others, ...cart.map(cartItemLabel)].join(' ')).split(/\s+/),
+		).some(w =>
+			normalizedText
+				.split(/[^a-z0-9]+/)
+				.some(s => s.length > 2 && fuzzyWordMatch(s, w)),
+		);
+		return inCart && !namesOther && isDuplicateMention(normalizedText, product, others);
 	};
 
 	/** Lo que cambió, por código, y lo que no se pudo, explicado por el modelo. */
@@ -3970,7 +4560,7 @@ export class IntentHandlerService {
 					adds: false,
 				})),
 			],
-			ctx.normalizedText,
+			listText(ctx.text),
 			ctx.countryInfo ?? ctx.session.lastCountryInfo ?? null,
 			ctx.session,
 		);
@@ -4694,7 +5284,14 @@ export class IntentHandlerService {
 		if (
 			validAdded.length === 0 &&
 			outcome.productChoices.length > 0 &&
-			outcome.productChoices[0].options.some(o => matchesRequestedProduct(change.product!, o.name))
+			(outcome.productChoices[0].picked ||
+				outcome.productChoices[0].options.some(o =>
+					// "Arcilla blanca": el color va en la presentación
+					matchesRequestedProduct(
+						change.product!,
+						[o.name, ...o.variants.map(v => v.name)].join(' '),
+					),
+				))
 		) {
 			result.productChoice = outcome.productChoices[0];
 			result.status = 'no_op';
@@ -5541,17 +6138,22 @@ export class IntentHandlerService {
 	): number | undefined => {
 		const pending = session.pendingChoiceQty;
 		if (!pending || !variant) return undefined;
-		session.pendingChoiceQty = null;
-		if (!pending.variantIds.includes(variant.variantId)) return undefined;
+		if (!pending.variantIds.includes(variant.variantId)) {
+			if (!pending.byVariant) session.pendingChoiceQty = null;
+			return undefined;
+		}
+		// Con opciones de varios productos quedan las demás: puede elegir otra después
+		const variantIds = pending.variantIds.filter(id => id !== variant.variantId);
+		session.pendingChoiceQty =
+			pending.byVariant && variantIds.length > 0 ? { ...pending, variantIds } : null;
+		const { quantity, measure } = pending.byVariant?.[variant.variantId] ?? pending;
 
 		// "4 kilos" y eligió la de 1 kg: 4 unidades
-		if (pending.measure) {
-			const amount = variantAmountIn(variant.name, pending.measure.dimension);
-			if (amount && pending.measure.base % amount === 0) {
-				return pending.measure.base / amount;
-			}
+		if (measure) {
+			const amount = variantAmountIn(variant.name, measure.dimension);
+			if (amount && measure.base % amount === 0) return measure.base / amount;
 		}
-		return pending.quantity;
+		return quantity;
 	};
 
 	/**
@@ -5972,6 +6574,29 @@ export class IntentHandlerService {
 			console.log(
 				`[WhatsApp Agent] Processed product list for quote: ${session.cart?.length ?? 0} items added to cart`,
 			);
+			const unresolved: PendingItem[] = [
+				...listResult.productChoices.flatMap(productChoice => pendingFromResult({ productChoice })),
+				...listResult.presentationChoices.flatMap(pc => pendingFromResult({ presentationChoice: pc })),
+				...listResult.bulkUnavailable.flatMap(bu => pendingFromResult({ bulkUnavailable: bu })),
+				...listResult.outOfStockDetails
+					.filter(d => d.currentStock === 0)
+					.map(d => ({ kind: 'soldOut' as const, name: spokenName(d.name) })),
+				...listResult.notFound.map(hint => ({ kind: 'notFound' as const, hint })),
+			];
+			ctx.orderNote = listResult.conversions.map(conversionNote).join(' ') || undefined;
+			if (
+				unresolved.length > 1 ||
+				(unresolved.length === 1 && aiProductList.length > 1) ||
+				listResult.notFound.length > 0
+			) {
+				return this.reportOrder(ctx, {
+					goal: 'request_quote',
+					before: [],
+					pending: unresolved,
+					notes: listResult.conversions.map(conversionNote),
+					currency,
+				});
+			}
 			// Presentación a granel agotada aquí: en un solo mensaje (vía modelo, variado)
 			// confirmar lo agregado y aclarar el no disponible + ofrecer kilos, antes de cotizar.
 			if (listResult.bulkUnavailable.length > 0) {
@@ -6084,81 +6709,12 @@ export class IntentHandlerService {
 						`Listo, agregué ${lastCartItem?.productName ?? 'el producto'} a su pedido. ¿Necesita algo más?`,
 				);
 		} else {
-			const currency =
-				session.lastCountryInfo?.currency ?? countryInfo?.currency ?? 'USD';
-			const isoCode =
-				session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO';
-			const localPhone = stripCallingCode(phoneNumber);
-			const existingCustomer = await this.customerService.findByPhone(
-				localPhone,
-				isoCode,
-			);
-			if (existingCustomer) {
-				session.pendingQuoteFlow = {
-					step: 'awaiting_confirmation',
-					outOfStockItems:
-						outOfStockFromList.length > 0 ? outOfStockFromList : undefined,
-					collectedData: {
-						fullName: existingCustomer.fullName,
-						dni: existingCustomer.dni,
-						phoneNumber: localPhone,
-						location: existingCustomer.location,
-						cityId: existingCustomer.cityId,
-						cityName: existingCustomer.cityName
-							? `${existingCustomer.cityName}${existingCustomer.regionName ? `, ${existingCustomer.regionName}` : ''}`
-							: undefined,
-						customerId: existingCustomer.id,
-						personId: existingCustomer.personId,
-					},
-				};
-				await saveSession(ctx.botPhoneNumberId, phoneNumber, session);
-				let reply = await this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'existing_customer_confirmation',
-						cart: session.cart,
-						currency,
-						quoteFlowData: session.pendingQuoteFlow.collectedData,
-					})
-					.catch(
-						() =>
-							`¡Hola de nuevo, ${existingCustomer.fullName}! Ya tengo sus datos registrados. ¿Procedemos con la cotización?`,
-					);
-				if (outOfStockDetailsFromList.length > 0) {
-					const lines = outOfStockDetailsFromList
-						.map(p => {
-							const stockNote =
-								p.currentStock > 0
-									? `solo hay ${p.currentStock} disponible${p.currentStock !== 1 ? 's' : ''}`
-									: 'sin stock';
-							const altNote =
-								p.alternatives.length > 0
-									? `; también disponible en: ${p.alternatives.map(a => `${a.name} (${a.stock})`).join(', ')}`
-									: '';
-							return `- ${p.name} (${stockNote}${altNote})`;
-						})
-						.join('\n');
-					reply += `\n\n⚠️ Los siguientes productos no tienen stock suficiente:\n${lines}`;
-				}
-				return reply;
-			} else {
-				session.pendingQuoteFlow = {
-					step: 'awaiting_customer_data',
-					outOfStockItems:
-						outOfStockFromList.length > 0 ? outOfStockFromList : undefined,
-					collectedData: { phoneNumber: localPhone },
-				};
-				await saveSession(ctx.botPhoneNumberId, phoneNumber, session);
-				return this.openai
-					.generateReply({
-						userMessage: text,
-						intent: 'request_quote',
-					})
-					.catch(
-						() =>
-							'¡Claro! Para armarle la cotización necesito su nombre completo y su número de cédula.',
-					);
-			}
+			const reply = await this.startCheckout(ctx, 'quote', session.cart);
+			const warned = outOfStockDetailsFromList
+				.filter(d => d.currentStock > 0)
+				.map(d => `De ${spokenName(d.name)} solo me quedan ${d.currentStock}.`);
+			const notes = [ctx.orderNote, ...warned].filter(Boolean).join(' ');
+			return notes ? `${notes}\n\n${reply}` : reply;
 		}
 	};
 
@@ -6217,7 +6773,7 @@ export class IntentHandlerService {
 				fixable: true,
 				adds: true,
 			})),
-			ctx.normalizedText,
+			listText(ctx.text),
 			countryInfo ?? session.lastCountryInfo ?? null,
 			session,
 		);
@@ -6252,6 +6808,39 @@ export class IntentHandlerService {
 					)
 					.some(w => saidWords.some(s => fuzzyWordMatch(s, w))),
 		);
+		const unresolved: PendingItem[] = [
+			...result.stockShortages
+				.filter(ss => !(ss.inCart && ss.available <= ss.inCart))
+				.flatMap(stockShortage => pendingFromResult({ stockShortage })),
+			...result.productChoices.flatMap(productChoice => pendingFromResult({ productChoice })),
+			...result.presentationChoices.flatMap(pc => pendingFromResult({ presentationChoice: pc })),
+			...result.bulkUnavailable.flatMap(bu => pendingFromResult({ bulkUnavailable: bu })),
+			...result.outOfStock.map(name => ({ kind: 'soldOut' as const, name: spokenName(name) })),
+			...result.notFound.map(hint => ({ kind: 'notFound' as const, hint })),
+		];
+		ctx.orderNote = result.conversions.map(conversionNote).join(' ') || undefined;
+		const goal = checkoutGoal(ctx.secondaryIntent?.intent);
+		if (
+			unresolved.length > 1 ||
+			(unresolved.length === 1 && productList.length > 1) ||
+			result.notFound.length > 0 ||
+			// "2 de coco y 1 de jojoba, para pagar": si solo se dice lo agotado, no se cobra lo demás
+			(goal && unresolved.length > 0) ||
+			(result.conversions.length > 0 && !(goal && unresolved.length === 0))
+		) {
+			return this.reportOrder(ctx, {
+				goal,
+				before: cartSnapshot,
+				pending: unresolved,
+				notes: [
+					...result.conversions.map(conversionNote),
+					...result.stockShortages
+						.filter(ss => ss.inCart && ss.available <= ss.inCart)
+						.map(ss => noMoreOf(session, shortageFacts(ss).label, ss.inCart ?? 0)),
+				],
+				currency,
+			});
+		}
 		// Lo que ya lleva completo no es una oferta: no queda nada más que sumarle
 		const noMore = result.stockShortages.filter(
 			ss => ss.inCart && ss.available <= ss.inCart,
@@ -6431,8 +7020,7 @@ export class IntentHandlerService {
 					.join('\n');
 				return `Sobre lo que pidió:\n${lines}\n\n¿Le dejo la presentación disponible?`;
 			}
-			const hints = productList.map(i => `"${i.productHint}"`).join(', ');
-			return `No encontré los productos solicitados (${hints}). ¿Puede revisar los nombres?`;
+			return '¿Qué producto le anoto?';
 		}
 		// Notas para el modelo: lo agregado (para confirmar y detectar "con gusto") + avisos
 		// de sin-stock. Se responde por el mismo formato edit_cart (saludo de primer mensaje,
@@ -6547,9 +7135,7 @@ export class IntentHandlerService {
 	private handleIntentPurchaseIntent = async (
 		ctx: IntentContext,
 	): Promise<string> => {
-		const { session, phoneNumber, botPhoneNumberId, text, countryInfo } = ctx;
-		const isoCode =
-			session.lastCountryInfo?.isoCode ?? countryInfo?.isoCode ?? 'CO';
+		const { session, phoneNumber, botPhoneNumberId, countryInfo } = ctx;
 		const localPhone = stripCallingCode(phoneNumber);
 		const cartItems = session.cart ?? [];
 		const hasQuote = !!session.lastQuoteId && !!session.lastQuoteSerial;
@@ -6557,7 +7143,11 @@ export class IntentHandlerService {
 
 		if (!hasCartItems && !hasQuote) {
 			return '¿Qué productos desea adquirir? Con gusto le ayudo.';
-		} else if (hasQuote) {
+		} else if (
+			hasQuote &&
+			(!hasCartItems ||
+				this.cartSignature(cartItems) === this.cartSignature(session.quotedCart))
+		) {
 			const currency =
 				session.lastCountryInfo?.currency ?? countryInfo?.currency ?? 'COP';
 			// Compra desde cotización: el medio de pago por defecto es el QR de
@@ -6565,7 +7155,7 @@ export class IntentHandlerService {
 			// awaiting_receipt). presentQuotePurchasePayment carga los datos de la
 			// cotización (incluido personId) y muestra el pago SIN repetir el resumen.
 			session.pendingPurchaseFlow = {
-				preferredPaymentMethod: ctx.aiPaymentMethod,
+				preferredPaymentMethod: ctx.aiPaymentMethod ?? session.givenData?.paymentMethod,
 				step: 'awaiting_receipt',
 				purchaseFromQuote: true,
 				quoteId: session.lastQuoteId,
@@ -6623,7 +7213,7 @@ export class IntentHandlerService {
 				);
 
 				session.pendingPurchaseFlow = {
-					preferredPaymentMethod: ctx.aiPaymentMethod,
+					preferredPaymentMethod: ctx.aiPaymentMethod ?? session.givenData?.paymentMethod,
 					step: 'awaiting_out_of_stock_resolution',
 					purchaseFromQuote: false,
 					items: purchasableItems,
@@ -6634,63 +7224,8 @@ export class IntentHandlerService {
 
 				return buildOutOfStockResolutionMessage(blockedItemsContext);
 			} else {
-				const existingCustomer = await this.customerService.findByPhone(
-					localPhone,
-					isoCode,
-				);
-				if (existingCustomer) {
-					session.pendingPurchaseFlow = {
-						preferredPaymentMethod: ctx.aiPaymentMethod,
-						step: 'awaiting_confirmation',
-						purchaseFromQuote: false,
-						items: purchasableItems,
-						currency,
-						collectedData: {
-							fullName: existingCustomer.fullName,
-							dni: existingCustomer.dni,
-							phoneNumber: localPhone,
-							location: existingCustomer.location,
-							cityId: existingCustomer.cityId,
-							cityName: existingCustomer.cityName
-								? `${existingCustomer.cityName}${existingCustomer.regionName ? `, ${existingCustomer.regionName}` : ''}`
-								: undefined,
-							customerId: existingCustomer.id,
-							personId: existingCustomer.personId,
-						},
-					};
-					return this.openai
-						.generateReply({
-							userMessage: text,
-							intent: 'existing_customer_purchase_confirmation',
-							cart: purchasableItems,
-							currency,
-							purchaseFlowData: session.pendingPurchaseFlow.collectedData,
-						})
-						.catch(
-							() =>
-								`¡Hola de nuevo, ${existingCustomer.fullName}! Ya tengo sus datos. ¿Procedemos con la compra?`,
-						);
-				} else {
-					session.pendingPurchaseFlow = {
-						preferredPaymentMethod: ctx.aiPaymentMethod,
-						step: 'awaiting_customer_data',
-						purchaseFromQuote: false,
-						items: purchasableItems,
-						currency,
-						collectedData: { phoneNumber: localPhone },
-					};
-					return this.openai
-						.generateReply({
-							userMessage: text,
-							intent: 'purchase_intent',
-						})
-						.catch(
-							() =>
-								'¡Claro! Para procesar su compra necesito su nombre completo y su número de cédula.',
-						);
-				}
+				return this.startCheckout(ctx, 'purchase', purchasableItems);
 			}
-			await saveSession(ctx.botPhoneNumberId, phoneNumber, session);
 		}
 	};
 

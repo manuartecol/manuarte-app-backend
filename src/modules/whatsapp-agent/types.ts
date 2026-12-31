@@ -1,3 +1,5 @@
+import type { PendingItem } from './helpers/pending-items';
+
 export interface BufferEntry {
 	botPhoneNumberId: string;
 	texts: string[];
@@ -36,6 +38,10 @@ export interface ProductChoice {
 	measure?: RequestedMeasure;
 	/** Por qué se pregunta, para el modelo (p. ej. no hay presentación de medio litro) */
 	reason?: string;
+	/** Las opciones las escogió el modelo entre las que se parecen: siempre se preguntan */
+	picked?: boolean;
+	/** Lo que pidió, cuando ninguna presentación suma esa cantidad exacta */
+	noExactMeasure?: RequestedMeasure;
 	options: ProductListEntry[];
 }
 
@@ -126,7 +132,6 @@ export interface CartChangeResult {
 
 export interface PendingQuoteFlow {
 	step:
-		| 'awaiting_cart_confirmation'
 		| 'awaiting_customer_data'
 		| 'awaiting_address'
 		| 'awaiting_city_selection'
@@ -220,6 +225,16 @@ export interface CollectionFlow {
 	cityCandidates?: Array<{ id: number; name: string; regionName: string }>;
 }
 
+/** Datos del cliente para la cotización o la compra, tal como los escribió. */
+export interface GivenData {
+	fullName?: string;
+	dni?: string;
+	phoneNumber?: string;
+	location?: string;
+	city?: string;
+	paymentMethod?: 'card' | 'nequi' | 'transfer';
+}
+
 export interface ConversationTurn {
 	role: 'user' | 'bot';
 	text: string;
@@ -289,6 +304,8 @@ export interface UserSession {
 	lastQuoteId?: string;
 	/** Serial de la última cotización creada para este cliente */
 	lastQuoteSerial?: string;
+	/** El pedido de esa cotización: si después pide algo más, se suma a esto */
+	quotedCart?: CartItem[];
 	/** Cantidad capeada al stock cuando fue insuficiente; el siguiente "Sí" la confirma */
 	pendingStockConfirmQty?: number;
 	/** Lo que pidió sin decir de qué producto ("quiero 2"): vale solo para su respuesta. */
@@ -305,7 +322,23 @@ export interface UserSession {
 		quantity: number;
 		measure?: RequestedMeasure;
 		variantIds: string[];
+		/** Opciones de varios productos a la vez: la cantidad que pidió de cada uno */
+		byVariant?: Record<string, { quantity: number; measure?: RequestedMeasure }>;
+		/** Una sola opción por producto: "sí, todo eso" las agrega todas */
+		isOneEach?: boolean;
 	} | null;
+	/**
+	 * Lo que se le preguntó de una lista y no ha contestado. Si pregunta por otra cosa
+	 * antes de elegir, se le recuerda; y antes de cobrar se le vuelve a mostrar una vez.
+	 */
+	openOrder?: { items: PendingItem[]; isSidetracked: boolean };
+	/**
+	 * Lo último que se le preguntó es por un producto. Con la compra a medias, un "sí"
+	 * contesta eso y no confirma los datos ni el pago.
+	 */
+	awaitsOrderAnswer?: boolean;
+	/** Iba a cotizar o a pagar y se le preguntó por lo que faltaba: al contestar, se sigue con eso */
+	checkoutAfterAnswer?: 'request_quote' | 'purchase_intent';
 	/** Elección de presentación pendiente (kilos sueltos vs bloque/caja) a resolver en el siguiente turno */
 	pendingPresentationChoice?: PendingPresentationChoice | null;
 	/** true si Gema nunca le ha respondido a este número (se evalúa una vez por sesión) */
@@ -335,6 +368,8 @@ export interface UserSession {
 	collectedCustomerName?: string;
 	/** Ciudad del cliente recogida informalmente en el chat */
 	collectedCity?: string;
+	/** Datos para el pedido que dio antes de que se los pidieran: no se le vuelven a pedir */
+	givenData?: GivenData;
 	/** Timestamp de la última compra COMPLETADA (comprobante recibido) en esta sesión.
 	 *  Se usa para dar un cierre/saludo acorde a "acaba de comprar" en vez de las frases
 	 *  genéricas de "me avisa cualquier cosa". */
