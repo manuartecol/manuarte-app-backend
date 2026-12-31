@@ -126,7 +126,7 @@ const STAFF_PENDING_REPLY = {
 	media: 'Permítame un momento y le respondo.',
 };
 /** Lo que dice en lugar de esas frases si la tienda está en el almuerzo. */
-const LUNCH_REPLY = 'Ahora están en almuerzo, le respondemos desde la 1 p. m.';
+const LUNCH_REPLY = 'Estamos en la hora de almuerzo. A la 1 p. m. le respondemos.';
 
 /** Mensajes con que arma el pedido: se atienden aunque además haya que pasarlo al vendedor. */
 const ORDER_INTENTS = new Set(['edit_cart', 'multi_product_add', 'select_product']);
